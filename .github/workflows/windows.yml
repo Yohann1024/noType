@@ -1,0 +1,61 @@
+name: windows
+on:
+  push:
+    branches: [windows, main]
+    tags: ["win-v*"]
+    paths: ["windows/**", ".github/workflows/windows.yml", "Resources/**"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - name: 编译
+        working-directory: windows
+        run: dotnet publish NoType/NoType.csproj -c Release -o publish
+      - name: 准备测试录音
+        working-directory: windows
+        shell: bash
+        run: |
+          N=sherpa-onnx-cohere-transcribe-2.0-nano-int8
+          curl -fsSL -o m.tar.bz2 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$N.tar.bz2
+          tar xjf m.tar.bz2 $N/test_wavs && rm m.tar.bz2
+          cp $N/test_wavs/cmn_hans_cn-1972__row_000562.wav test_zh10.wav
+          cp $N/test_wavs/cmn_hans_cn-1759__row_000709.wav test_zh25.wav
+          cp $N/test_wavs/en_us-1671__row_000110.wav test_en.wav
+          rm -rf $N
+      - name: 测试
+        working-directory: windows
+        shell: pwsh
+        run: |
+          $p = Start-Process publish\noType.exe -ArgumentList '--test','testout','--model' -PassThru
+          if (-not $p.WaitForExit(1200000)) { $p.Kill(); Get-Content testout\result.txt -Encoding utf8; throw "测试超时" }
+          Get-Content testout\result.txt -Encoding utf8
+          Remove-Item testout\data -Recurse -Force -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) { throw "有测试没通过" }
+      - name: 打安装包
+        if: always()
+        working-directory: windows
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          Invoke-WebRequest https://raw.githubusercontent.com/jrsoftware/issrc/is-6_4_3/Files/Languages/Unofficial/ChineseSimplified.isl -OutFile ChineseSimplified.isl
+          $v = ([xml](Get-Content NoType\NoType.csproj)).Project.PropertyGroup.Version
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$v" installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem out | ForEach-Object { "$($_.Name) $([int]($_.Length/1MB)) MB $((Get-FileHash $_.FullName).Hash)" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test, path: windows/testout }
+      - uses: actions/upload-artifact@v4
+        with: { name: installer, path: windows/out }
+      - name: 发布
+        if: startsWith(github.ref, 'refs/tags/win-v')
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "$GITHUB_REF_NAME" windows/out/*.exe --title "noType Windows ${GITHUB_REF_NAME#win-v}" --notes-file windows/RELEASE.md
