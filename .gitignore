@@ -1,0 +1,17 @@
+# 编译产物
+.build/
+build/
+iOS/build*/
+DerivedData/
+__pycache__/
+*.pyc
+
+# 由 iOS/project.yml 用 xcodegen 生成
+iOS/*.xcodeproj/
+
+# 本地配置与个人数据
+.env
+config.json
+Recordings/
+xcuserdata/
+.DS_Store

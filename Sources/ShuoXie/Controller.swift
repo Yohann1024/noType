@@ -1,0 +1,601 @@
+import AppKit
+import AVFoundation
+
+/// 一次语音输入的全过程：录音 → 转写（本地 MLX / 云端 Cohere）→ 润色/翻译/问答 → 输入到光标处 → 监听纠正自动学习
+final class Controller {
+    enum State { case idle, recording, processing }
+    private(set) var state = State.idle
+
+    let hotkeys = HotkeyManager()
+    let overlay = Overlay()
+    let answerCard = AnswerCard()
+    private let recorder = Recorder()
+    private var mode = Mode.dictate
+    private var app = ""
+    private var targetApp: NSRunningApplication?
+    private var inputContext = InputContext()
+    private var selectionTask: Task<String, Never>?
+    private var work: Task<Void, Never>?
+    private var streamTask: Task<Void, Never>?
+    private var activeCommitTask: Task<Void, Never>?
+    private var muteWork: DispatchWorkItem?
+    private var stopSoundWork: DispatchWorkItem?
+
+    // 边说边出字（实时流式听写）状态
+    private var isLiveStreamingActive = false
+    private var chunkStartByte = 0
+    private var hasSpokenInChunk = false
+    private var lastSpeechAt = Date.distantPast
+    private var streamedRawParts: [String] = []
+    private var streamedOutParts: [String] = []
+
+    private var maxSeconds: Double {
+        // 本地模型自动按静音切片，无 25MB 限制；云端 Cohere 单文件上限 25MB（约 12 分钟）
+        st.settings.asrBackend == .local ? 3600.0 : 720.0
+    }
+
+    private var st: AppState { AppState.shared }
+
+    init() {
+        hotkeys.handler = { [weak self] a in self?.handle(a) }
+        hotkeys.isProcessing = { [weak self] in self?.state == .processing }
+        hotkeys.onSubmitKey = { CorrectionMonitor.shared.captureBeforeSubmit() }
+        overlay.model.onCancel = { [weak self] in self?.cancel(silent: false) }
+        overlay.model.onConfirm = { [weak self] in self?.finish() }
+        recorder.onLevel = { [weak self] lv in
+            guard let self, self.state == .recording else { return }
+            self.overlay.model.push(level: lv)
+            let secs = Int(self.recorder.duration)
+            if self.overlay.model.elapsedSeconds != secs {
+                self.overlay.model.elapsedSeconds = secs
+            }
+            if self.isLiveStreamingActive && lv >= 0.010 {
+                self.hasSpokenInChunk = true
+                self.lastSpeechAt = Date()
+            }
+            if self.recorder.duration > self.maxSeconds { self.finish() }
+        }
+        LearningEngine.shared.onLearnToast = { [weak self] msg in
+            DispatchQueue.main.async {
+                guard let self, self.state == .idle else { return }
+                self.overlay.show(.message(msg, isError: false), autoHide: 3.2)
+            }
+        }
+        MemoryAssistant.shared.onActionToast = { [weak self] msg in
+            DispatchQueue.main.async {
+                guard let self, self.state == .idle else { return }
+                self.overlay.show(.message(msg, isError: false), autoHide: 3.6)
+            }
+        }
+    }
+
+    private func handle(_ a: HotkeyManager.Action) {
+        switch a {
+        case .start(let m): start(m)
+        case .switchMode(let m):
+            guard state == .recording else { return }
+            mode = m
+            overlay.model.mode = m
+            if m != .dictate {
+                stopLiveStreaming()
+        activeCommitTask?.cancel()
+        activeCommitTask = nil
+            }
+            if m == .ask { selectionTask = Task { await TextIO.selectedText() } }
+        case .handsFree:
+            if state == .recording { overlay.model.handsFree = true }
+        case .finish: finish()
+        case .cancel(let silent): cancel(silent: silent)
+        case .pasteLast: pasteLast()
+        }
+    }
+
+    func start(_ m: Mode) {
+        guard state == .idle else { return }
+        // 开始新录音前，先收尾上一次的纠正监听
+        CorrectionMonitor.shared.finalizeNow()
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            hotkeys.reset()
+            overlay.show(.message("需要麦克风权限", isError: true), autoHide: 2.5)
+            return
+        }
+        // 先取消任何残留的延迟静音/结束音效任务并解除静音，保证每次按 Fn 的变形音 100% 响亮
+        muteWork?.cancel()
+        muteWork = nil
+        stopSoundWork?.cancel()
+        stopSoundWork = nil
+        AudioDevices.unmuteOutput()
+        Sounds.start()
+
+        mode = m
+        targetApp = NSWorkspace.shared.frontmostApplication
+        inputContext = st.settings.useContextAwareness ? TextIO.captureInputContext() : InputContext(appName: TextIO.frontAppName)
+        app = inputContext.appName.isEmpty ? TextIO.frontAppName : inputContext.appName
+        selectionTask = m == .ask ? Task { await TextIO.selectedText() } : nil
+        answerCard.close()
+        do {
+            try recorder.start(micUID: st.settings.micUID, voiceIsolation: st.settings.voiceIsolation)
+        } catch {
+            hotkeys.reset()
+            overlay.show(.message(error.localizedDescription, isError: true), autoHide: 2.5)
+            return
+        }
+        state = .recording
+        if st.settings.muteBackground {
+            // 等 0.42s 机械变形音完整播放完毕再静音背景声音（可被 finish/cancel 精准取消）
+            let mw = DispatchWorkItem { [weak self] in
+                if self?.state == .recording { AudioDevices.muteOutput() }
+            }
+            muteWork = mw
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: mw)
+        }
+        overlay.model.mode = m
+        overlay.model.handsFree = false
+        overlay.model.liveText = ""
+        overlay.model.elapsedSeconds = 0
+        overlay.model.levels = [CGFloat](repeating: 0.08, count: 14)
+        overlay.show(.recording)
+
+        // 边说边出字模式（仅听写 + 本地引擎可用）
+        if m == .dictate && st.settings.dictationOutputMode == .liveStreaming && st.settings.asrBackend == .local {
+            startLiveStreaming()
+        } else {
+            stopLiveStreaming()
+        activeCommitTask?.cancel()
+        activeCommitTask = nil
+        }
+    }
+
+    private func startLiveStreaming() {
+        stopLiveStreaming()
+        activeCommitTask?.cancel()
+        activeCommitTask = nil
+        isLiveStreamingActive = true
+        chunkStartByte = 0
+        hasSpokenInChunk = false
+        lastSpeechAt = Date()
+        streamedRawParts = []
+        streamedOutParts = []
+
+        streamTask = Task { @MainActor [weak self] in
+            var lastPreviewAt = Date.distantPast
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard let self, self.state == .recording, self.isLiveStreamingActive else { break }
+
+                let now = Date()
+                let uncommittedSec = Double(max(0, self.recorder.currentByteCount - self.chunkStartByte)) / 32000.0
+                let silenceSec = now.timeIntervalSince(self.lastSpeechAt)
+
+                // 1) 句间停顿 >= 0.72s 或单段连续说话 >= 12s：立刻转写整理并直接打进当前输入框
+                if self.hasSpokenInChunk && uncommittedSec >= 0.55 && (silenceSec >= 0.72 || uncommittedSec >= 12.0) {
+                    let (sliceWAV, endByte, _) = self.recorder.snapshotWAV(fromByteOffset: self.chunkStartByte)
+                    self.chunkStartByte = endByte
+                    self.hasSpokenInChunk = false
+                    self.overlay.model.liveText = ""
+                    let commit = Task<Void, Never> { @MainActor [weak self] in
+                        await self?.commitLiveChunk(wav: sliceWAV)
+                    }
+                    self.activeCommitTask = commit
+                    await commit.value
+                    lastPreviewAt = Date()
+                    continue
+                }
+
+                // 2) 正在说话中：每 ~0.65s 刷新一次底部实时字幕预览
+                if self.hasSpokenInChunk && uncommittedSec >= 0.45 && now.timeIntervalSince(lastPreviewAt) >= 0.65 {
+                    let expectedStart = self.chunkStartByte
+                    let (sliceWAV, _, _) = self.recorder.snapshotWAV(fromByteOffset: expectedStart)
+                    lastPreviewAt = now
+                    if let preview = try? await LocalASR.shared.transcribe(wav: sliceWAV, settings: self.st.settings),
+                       !Task.isCancelled,
+                       self.state == .recording,
+                       self.isLiveStreamingActive,
+                       self.chunkStartByte == expectedStart,
+                       !preview.isEmpty {
+                        self.overlay.model.liveText = preview
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopLiveStreaming() {
+        streamTask?.cancel()
+        streamTask = nil
+        isLiveStreamingActive = false
+        overlay.model.liveText = ""
+    }
+
+    @MainActor
+    private func commitLiveChunk(wav: Data) async {
+        let s = st.settings
+        guard let raw = try? await LocalASR.shared.transcribe(wav: wav, settings: s),
+              !raw.isEmpty else { return }
+        let outText: String
+        if s.polish && !s.deepseekKey.isEmpty {
+            // 流式单句关闭多要点列表标题，保持自然流畅的即时上屏体验
+            var chunkSettings = s
+            chunkSettings.autoFormat = false
+            if let out = try? await Controller.produce(
+                raw: raw,
+                mode: .dictate,
+                app: app,
+                context: s.useContextAwareness ? inputContext : nil,
+                selection: "",
+                settings: chunkSettings,
+                words: st.dictionary,
+                snippets: st.snippets,
+                facts: st.personalFacts,
+                style: st.styleProfile
+            ), out.kind == .insert, !out.text.isEmpty {
+                outText = out.text
+            } else {
+                outText = raw
+            }
+        } else {
+            outText = raw
+        }
+        streamedRawParts.append(raw)
+        streamedOutParts.append(outText)
+        let stitched = TextIO.smartStitch(outText, beforeCursor: inputContext.beforeCursor, afterCursor: inputContext.afterCursor)
+        // 把已上屏的片段更新进光标前上下文，便于下一句衔接
+        inputContext.beforeCursor = String((inputContext.beforeCursor + stitched).suffix(240))
+        TextIO.insert(stitched, targetApp: targetApp)
+    }
+
+    func finish() {
+        guard state == .recording else { return }
+        hotkeys.reset()
+        muteWork?.cancel()
+        muteWork = nil
+        let wasStreaming = isLiveStreamingActive
+        let tailSnap = wasStreaming ? recorder.snapshotWAV(fromByteOffset: chunkStartByte) : nil
+        let hadTailSpeech = hasSpokenInChunk
+        stopLiveStreaming()
+
+        let (wav, dur, hasSpeech) = recorder.stop()
+        AudioDevices.unmuteOutput()
+        guard dur >= 0.4 else {
+            state = .idle
+            overlay.show(.hidden)
+            return
+        }
+        if !hasSpeech && !wasStreaming {
+            state = .idle
+            overlay.show(.hidden)
+            return
+        }
+        let sw = DispatchWorkItem { Sounds.stop() }
+        stopSoundWork = sw
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: sw)
+        let file = "\(Int(Date().timeIntervalSince1970 * 1000)).wav"
+        let fileURL = st.recordingsDir.appendingPathComponent(file)
+        try? wav.write(to: fileURL)
+
+        if wasStreaming {
+            state = .processing
+            overlay.show(.processing)
+            let (a, target, ctx) = (app, targetApp, inputContext)
+            let inFlightCommit = activeCommitTask
+            activeCommitTask = nil
+            work = Task { @MainActor [weak self] in
+                await inFlightCommit?.value
+                guard let self else { return }
+                await self.finishLiveStreaming(
+                    tailWAV: tailSnap?.wav ?? Data(),
+                    tailDuration: tailSnap?.duration ?? 0,
+                    hadTailSpeech: hadTailSpeech,
+                    fullWAV: wav,
+                    fullDuration: dur,
+                    file: file,
+                    app: a,
+                    targetApp: target,
+                    context: ctx,
+                    existingRaw: self.streamedRawParts,
+                    existingOut: self.streamedOutParts
+                )
+            }
+            return
+        }
+
+        state = .processing
+        overlay.show(.processing)
+        let (m, a, target, ctx, sel) = (mode, app, targetApp, inputContext, selectionTask)
+        work = Task { @MainActor [weak self] in
+            await self?.process(wav: wav, fileURL: fileURL, duration: dur, file: file, mode: m, app: a, targetApp: target, context: ctx, selection: sel)
+        }
+    }
+
+    @MainActor
+    private func finishLiveStreaming(
+        tailWAV: Data,
+        tailDuration: Double,
+        hadTailSpeech: Bool,
+        fullWAV: Data,
+        fullDuration: Double,
+        file: String,
+        app: String,
+        targetApp: NSRunningApplication?,
+        context: InputContext,
+        existingRaw: [String],
+        existingOut: [String]
+    ) async {
+        let s = st.settings
+        var allRaw = existingRaw
+        var allOut = existingOut
+        var lastInserted = ""
+        let beforeSnap = TextIO.focusedTextSnapshot()
+
+        // 把最后还没上屏的尾段（或整段，如果期间一直没停顿）转写并上屏
+        let shouldProcessTail = (hadTailSpeech && tailDuration >= 0.35) || allOut.isEmpty
+        if shouldProcessTail {
+            let wavToUse = allOut.isEmpty ? fullWAV : tailWAV
+            if let raw = try? await LocalASR.shared.transcribe(wav: wavToUse, settings: s), !raw.isEmpty {
+                var chunkSettings = s
+                if !allOut.isEmpty { chunkSettings.autoFormat = false }
+                let outText: String
+                if let out = try? await Controller.produce(
+                    raw: raw,
+                    mode: .dictate,
+                    app: app,
+                    context: s.useContextAwareness ? context : nil,
+                    selection: "",
+                    settings: chunkSettings,
+                    words: st.dictionary,
+                    snippets: st.snippets,
+                    facts: st.personalFacts,
+                    style: st.styleProfile
+                ), out.kind == .insert, !out.text.isEmpty {
+                    outText = out.text
+                } else {
+                    outText = raw
+                }
+                let stitched = TextIO.smartStitch(outText, beforeCursor: context.beforeCursor, afterCursor: context.afterCursor)
+                allRaw.append(raw)
+                allOut.append(stitched)
+                lastInserted = stitched
+                overlay.show(.hidden)
+                TextIO.insert(stitched, targetApp: targetApp, beforeSnapshot: beforeSnap)
+            } else {
+                overlay.show(.hidden)
+            }
+        } else {
+            overlay.show(.hidden)
+        }
+
+        state = .idle
+        let combinedRaw = allRaw.joined()
+        let combinedOut = allOut.joined()
+        if !combinedOut.isEmpty {
+            let item = HistoryItem(mode: .dictate, raw: combinedRaw, text: combinedOut, app: app, duration: fullDuration, audioFile: file)
+            st.addHistory(item)
+            MemoryAssistant.shared.analyzeInBackground(raw: combinedRaw, polished: combinedOut, app: app)
+            if !lastInserted.isEmpty {
+                CorrectionMonitor.shared.trackInsertion(
+                    historyId: item.id,
+                    app: app,
+                    raw: combinedRaw,
+                    insertedText: lastInserted,
+                    beforeSnapshot: beforeSnap
+                )
+            }
+        } else {
+            try? FileManager.default.removeItem(at: st.recordingsDir.appendingPathComponent(file))
+        }
+    }
+
+    func cancel(silent: Bool) {
+        hotkeys.reset()
+        muteWork?.cancel()
+        muteWork = nil
+        stopSoundWork?.cancel()
+        stopSoundWork = nil
+        stopLiveStreaming()
+        activeCommitTask?.cancel()
+        activeCommitTask = nil
+        switch state {
+        case .idle: return
+        case .recording:
+            _ = recorder.stop()
+            AudioDevices.unmuteOutput()
+        case .processing:
+            work?.cancel()
+        }
+        state = .idle
+        if silent {
+            overlay.show(.hidden)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { Sounds.cancel() }
+            overlay.show(.message("已取消", isError: false), autoHide: 1.0)
+        }
+    }
+
+    func pasteLast() {
+        let text = st.lastTranscript.isEmpty ? (st.history.first?.text ?? "") : st.lastTranscript
+        guard !text.isEmpty else {
+            overlay.show(.message("还没有可粘贴的内容", isError: true), autoHide: 1.5)
+            return
+        }
+        TextIO.insert(text)
+    }
+
+    @MainActor
+    private func process(wav: Data, fileURL: URL, duration: Double, file: String, mode: Mode, app: String, targetApp: NSRunningApplication?, context: InputContext, selection: Task<String, Never>?) async {
+        let s = st.settings
+        func fail(_ msg: String) {
+            state = .idle
+            Sounds.error()
+            overlay.show(.message(msg, isError: true), autoHide: 4)
+        }
+        do {
+            let raw = try await ASR.transcribe(wav: wav, fileURL: fileURL, settings: s)
+            if Task.isCancelled { return }
+            guard !raw.isEmpty else {
+                try? FileManager.default.removeItem(at: fileURL)
+                if s.asrBackend == .local && s.voiceprintEnabled && LocalASR.shared.lastDroppedBystanderSegments > 0 {
+                    fail("已过滤旁人语音，未检测到你的声音")
+                } else {
+                    fail("没听清，再说一次")
+                }
+                return
+            }
+            let selText = await selection?.value ?? ""
+            let clipText = (mode == .ask && selText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                ? TextIO.safeClipboardContext()
+                : ""
+            let out = try await Controller.produce(
+                raw: raw,
+                mode: mode,
+                app: app,
+                context: s.useContextAwareness ? context : nil,
+                selection: selText,
+                clipboard: clipText,
+                settings: s,
+                words: st.dictionary,
+                snippets: st.snippets,
+                facts: st.personalFacts,
+                style: st.styleProfile
+            )
+            if Task.isCancelled { return }
+            state = .idle
+            if out.kind == .cancelled {
+                try? FileManager.default.removeItem(at: fileURL)
+                overlay.show(.message("已撤回整句", isError: false), autoHide: 1.5)
+                return
+            }
+            let finalText = (mode == .dictate && out.kind == .insert && s.useContextAwareness)
+                ? TextIO.smartStitch(out.text, beforeCursor: context.beforeCursor, afterCursor: context.afterCursor)
+                : out.text
+            let historyItem = HistoryItem(mode: mode, raw: raw, text: finalText, app: app, duration: duration, audioFile: file)
+            switch out.kind {
+            case .insert:
+                // 先收起悬浮条，再采集快照并粘贴（防止悬浮条或系统表情框干扰目标应用焦点）
+                overlay.show(out.warning.map { .message($0, isError: true) } ?? .hidden, autoHide: 3)
+                let beforeSnap = TextIO.focusedTextSnapshot()
+                TextIO.insert(finalText, targetApp: targetApp, beforeSnapshot: beforeSnap) { [weak self] notice in
+                    DispatchQueue.main.async {
+                        guard let self, self.state == .idle else { return }
+                        self.overlay.show(.message(notice, isError: false), autoHide: 3)
+                    }
+                }
+                if mode == .dictate || mode == .ask {
+                    CorrectionMonitor.shared.trackInsertion(
+                        historyId: historyItem.id,
+                        app: app,
+                        raw: raw,
+                        insertedText: finalText,
+                        beforeSnapshot: beforeSnap
+                    )
+                }
+            case .answer:
+                overlay.show(.hidden)
+                answerCard.show(question: raw, answer: finalText)
+            case .search:
+                overlay.show(.hidden)
+                var c = URLComponents(string: "https://www.google.com/search")!
+                c.queryItems = [URLQueryItem(name: "q", value: finalText)]
+                if let u = c.url { NSWorkspace.shared.open(u) }
+            case .cancelled:
+                break
+            }
+            st.addHistory(historyItem)
+            if mode == .dictate {
+                MemoryAssistant.shared.analyzeInBackground(raw: raw, polished: finalText, app: app)
+            }
+        } catch {
+            if Task.isCancelled { return }
+            // 转写或处理失败：录音留着，历史里可以重试
+            st.addHistory(HistoryItem(mode: mode, raw: "", text: "", app: app, duration: duration, audioFile: file))
+            fail(error.localizedDescription)
+        }
+    }
+
+    struct Output {
+        enum Kind { case insert, answer, search, cancelled }
+        var kind: Kind
+        var text: String
+        var warning: String?
+    }
+
+    /// 转写原文 → 最终输出。历史记录的「重试」也走这里
+    static func produce(
+        raw: String,
+        mode: Mode,
+        app: String,
+        context: InputContext? = nil,
+        selection: String,
+        clipboard: String = "",
+        settings s: Settings,
+        words: [DictWord],
+        snippets: [VoiceSnippet] = [],
+        facts: [PersonalFact] = [],
+        style: StyleProfile
+    ) async throws -> Output {
+        switch mode {
+        case .dictate:
+            // 0ms 精确匹配语音快捷短语（跳过 LLM 延迟直接展开）
+            if let expanded = SnippetMatcher.exactMatch(raw: raw, snippets: snippets) {
+                return Output(kind: .insert, text: expanded)
+            }
+            guard s.polish, !s.deepseekKey.isEmpty else {
+                let fallback = SnippetMatcher.inlineExpand(raw, snippets: snippets)
+                return Output(kind: .insert, text: fallback, warning: s.polish ? "没填 DeepSeek key，输出的是未整理的原文" : nil)
+            }
+            do {
+                let t = try await DeepSeek.chat(
+                    system: Prompts.dictate(
+                        app: app,
+                        context: context,
+                        words: words,
+                        snippets: snippets,
+                        facts: facts,
+                        style: style,
+                        styleEnabled: s.autoLearnStyle,
+                        autoFormat: s.autoFormat
+                    ),
+                    user: "<transcript>\n\(raw)\n</transcript>",
+                    fast: true,
+                    settings: s
+                )
+                if t == Prompts.cancelSentinel || t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return Output(kind: .cancelled, text: "")
+                }
+                let finalOut = SnippetMatcher.inlineExpand(t, snippets: snippets)
+                // 整理结果比原文长出一大截（且不含快捷短语展开），多半是模型在答题而不是整理，退回原文
+                let maxAllowed = max(raw.count * 3 + 60, snippets.map(\.expansion.count).max() ?? 0 + raw.count + 80)
+                if finalOut.count > maxAllowed { return Output(kind: .insert, text: raw) }
+                return Output(kind: .insert, text: finalOut)
+            } catch {
+                return Output(kind: .insert, text: SnippetMatcher.inlineExpand(raw, snippets: snippets), warning: "整理失败，输出的是原文")
+            }
+        case .translate:
+            let t = try await DeepSeek.chat(
+                system: Prompts.translate(target: s.translateTarget, words: words),
+                user: "<transcript>\n\(raw)\n</transcript>",
+                fast: true,
+                settings: s
+            )
+            return Output(kind: .insert, text: t)
+        case .ask:
+            let hasSel = !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let sys = hasSel
+                ? Prompts.askWithSelection(app: app)
+                : Prompts.askWithoutSelection(app: app, context: context, facts: facts, clipboard: clipboard, style: style, styleEnabled: s.autoLearnStyle)
+            let user = hasSel ? "<selection>\n\(selection)\n</selection>\n<voice>\n\(raw)\n</voice>" : "<voice>\n\(raw)\n</voice>"
+            let reply = try await DeepSeek.chat(system: sys, user: user, json: true, settings: s)
+            var body = reply
+            if let a = body.firstIndex(of: "{"), let b = body.lastIndex(of: "}"), a < b { body = String(body[a...b]) }
+            guard let obj = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any],
+                  let content = obj["content"] as? String else {
+                return Output(kind: .answer, text: reply)
+            }
+            switch obj["type"] as? String {
+            case "edit", "write": return Output(kind: .insert, text: content)
+            case "search": return Output(kind: .search, text: content)
+            default: return Output(kind: .answer, text: content)
+            }
+        }
+    }
+}

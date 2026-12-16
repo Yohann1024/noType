@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>noType</string>
+    <key>CFBundleDisplayName</key><string>noType</string>
+    <key>CFBundleIdentifier</key><string>local.clay.shuoxie</string>
+    <key>CFBundleExecutable</key><string>ShuoXie</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>noType 需要用麦克风听你说话，把语音转成文字。</string>
+    <key>NSCalendarsFullAccessUsageDescription</key><string>noType 会在你口述提到行程安排或取消行程时，自动帮你写入或取消日历日程。</string>
+    <key>NSCalendarsUsageDescription</key><string>noType 会在你口述提到行程安排或取消行程时，自动帮你写入或取消日历日程。</string>
+    <key>NSRemindersFullAccessUsageDescription</key><string>noType 会在你口述提到待办事项时，自动帮你创建或完成提醒事项。</string>
+    <key>NSRemindersUsageDescription</key><string>noType 会在你口述提到待办事项时，自动帮你创建或完成提醒事项。</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
