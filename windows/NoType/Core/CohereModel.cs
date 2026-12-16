@@ -43,13 +43,25 @@ public sealed class CohereModel : IDisposable
         foreach (var (start, len) in Split(samples))
         {
             ct.ThrowIfCancellationRequested();
-            if (len < 3200) continue;
+            if (len < 3200 || Silent(samples.AsSpan(start, len))) continue;   // 模型对着静音会编出句子来
             var t = Decode(samples.AsSpan(start, len), language, clean, ct).Trim();
             if (t.Length == 0) continue;
             if (sb.Length > 0 && language is not ("zh" or "ja")) sb.Append(' ');
             sb.Append(t);
         }
         return sb.ToString();
+    }
+
+    /// 最响的 0.1 秒都没有人声该有的音量
+    private static bool Silent(ReadOnlySpan<float> s)
+    {
+        for (var i = 0; i < s.Length; i += 1600)
+        {
+            double e = 0; var w = s.Slice(i, Math.Min(1600, s.Length - i));
+            foreach (var v in w) e += v * v;
+            if (Math.Sqrt(e / w.Length) > 0.0015) return false;
+        }
+        return true;
     }
 
     private static IEnumerable<(int, int)> Split(float[] s)

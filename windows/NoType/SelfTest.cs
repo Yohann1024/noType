@@ -82,9 +82,12 @@ internal static class SelfTest
         for (var i = 0; i <= 4; i++) { s.OnboardingStep = i; main.Content = null; main.Render(); await Shot(main, dir, "guide" + i); }
         s.OnboardingDone = true; main.Content = null;
         foreach (var t in new[] { "home", "history", "dict", "settings" }) { main.Go(t); await Shot(main, dir, t); }
+        if (Find<ScrollViewer>(main) is { } sv) { sv.ScrollToEnd(); await Shot(main, dir, "settings2"); }
+        if (Find<ComboBox>(main) is { } cb) { cb.IsDropDownOpen = true; await Task.Delay(400); Check("下拉框能展开", cb.IsDropDownOpen && cb.Items.Count > 1); cb.IsDropDownOpen = false; }
         App.Quitting = true; main.Close();
         var ov = new Overlay(); var win = (Window)typeof(Overlay).GetField("_w", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(ov)!;
-        ov.Recording(Mode.Dictate, false); foreach (var v in new[] { .02f, .05f, .08f, .1f, .07f, .04f, .09f, .06f, .03f, .08f }) ov.Level(v); await Shot(win, dir, "pill_rec", 200);
+        ov.Recording(Mode.Dictate, false); foreach (var v in new[] { .02f, .05f, .08f, .1f, .07f, .04f, .09f, .06f, .03f, .08f }) ov.Level(v); await Shot(win, dir, "pill_rec", 400);
+        var pill = (FrameworkElement)win.Content; Check("悬浮条可见", win.IsVisible && pill.Opacity > 0.9 && pill.ActualWidth > 100 && win.Left >= 0, $"{pill.ActualWidth:F0}x{pill.ActualHeight:F0} 透明度 {pill.Opacity:F2} 位置 {win.Left:F0},{win.Top:F0}");
         ov.Recording(Mode.Translate, true); foreach (var v in new[] { .02f, .05f, .08f, .1f, .07f }) ov.Level(v); await Shot(win, dir, "pill_free", 200);
         ov.Thinking(Mode.Dictate); await Shot(win, dir, "pill_think", 300); ov.Message("没听清，再说一次", true, 9); await Shot(win, dir, "pill_msg", 200);
         ov.Learned(new() { Word = "Cohere", Wrong = "口黑儿", Total = 5 }); await Shot(win, dir, "pill_learn1", 600); await Shot(win, dir, "pill_learn2", 1400); ov.Hide();
@@ -104,11 +107,17 @@ internal static class SelfTest
         _log.WriteLine($"内存 {Process.GetCurrentProcess().WorkingSet64 / 1_000_000} MB");
     }
 
+    private static T? Find<T>(DependencyObject o) where T : DependencyObject
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(o); i++) { var c = VisualTreeHelper.GetChild(o, i); if (c is T t || (t = Find<T>(c)!) is not null) return t; }
+        return null;
+    }
+
     private static async Task Shot(Window w, string dir, string name, int wait = 500)
     {
         await Task.Delay(wait); await w.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
         var r = new RenderTargetBitmap((int)(w.ActualWidth * 1.5), (int)(w.ActualHeight * 1.5), 144, 144, PixelFormats.Pbgra32); var v = new DrawingVisual();
-        using (var c = v.RenderOpen()) { var all = new Rect(0, 0, w.ActualWidth, w.ActualHeight); if (w.AllowsTransparency) c.DrawRectangle(Ui.B(0xBCD3EE), null, all); else c.DrawRectangle(w.Background, null, all); c.DrawRectangle(new VisualBrush((Visual)w.Content) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top, ViewboxUnits = BrushMappingMode.Absolute, Viewbox = VisualTreeHelper.GetDescendantBounds((Visual)w.Content) is var b ? new Rect(0, 0, Math.Max(1, b.Right), Math.Max(1, b.Bottom)) : default }, null, w.AllowsTransparency && w.Content is FrameworkElement f ? new Rect(f.TranslatePoint(new Point(), w), new Size(f.ActualWidth, f.ActualHeight)) : new Rect(0, 0, Math.Max(1, VisualTreeHelper.GetDescendantBounds((Visual)w.Content).Right), Math.Max(1, VisualTreeHelper.GetDescendantBounds((Visual)w.Content).Bottom))); }
-        r.Render(v); var e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(r)); await using var o = File.Create(Path.Combine(dir, name + ".png")); e.Save(o);
+        using (var c = v.RenderOpen()) c.DrawRectangle(w.AllowsTransparency ? Ui.B(0xBCD3EE) : w.Background, null, new Rect(0, 0, w.ActualWidth, w.ActualHeight));
+        r.Render(v); r.Render((Visual)VisualTreeHelper.GetChild(w, 0)); var e = new PngBitmapEncoder(); e.Frames.Add(BitmapFrame.Create(r)); await using var o = File.Create(Path.Combine(dir, name + ".png")); e.Save(o);
     }
 }

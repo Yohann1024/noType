@@ -126,12 +126,47 @@ internal static class Ui
 
     public static ComboBox Pick(IEnumerable<(string id, string name)> o, string cur, Action<string> set)
     {
-        var l = o.ToList(); var c = new ComboBox { MinWidth = 170, FontSize = 13, Padding = new Thickness(10, 6, 10, 6), VerticalAlignment = VerticalAlignment.Center };
+        var l = o.ToList(); var c = new ComboBox { MinWidth = 170, FontSize = 13, VerticalAlignment = VerticalAlignment.Center, Style = (Style)Styles["combo"] };
         foreach (var (_, n) in l) c.Items.Add(n);
         c.SelectedIndex = Math.Max(0, l.FindIndex(x => x.id == cur));
         c.SelectionChanged += (_, _) => { if (c.SelectedIndex >= 0) set(l[c.SelectedIndex].id); };
         return c;
     }
+
+    /// 下拉框和滚动条换掉系统自带的老样式
+    public static readonly ResourceDictionary Styles = (ResourceDictionary)System.Windows.Markup.XamlReader.Parse("""
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+          <Style x:Key="combo" TargetType="ComboBox">
+            <Setter Property="Foreground" Value="#1C191A"/><Setter Property="Cursor" Value="Hand"/><Setter Property="MaxDropDownHeight" Value="320"/>
+            <Setter Property="ItemContainerStyle"><Setter.Value>
+              <Style TargetType="ComboBoxItem"><Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="ComboBoxItem"><Border x:Name="b" CornerRadius="8" Padding="11,8" Margin="5,1" Background="Transparent"><ContentPresenter/></Border>
+                  <ControlTemplate.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter TargetName="b" Property="Background" Value="#F0F0F2"/></Trigger><Trigger Property="IsSelected" Value="True"><Setter Property="FontWeight" Value="SemiBold"/></Trigger></ControlTemplate.Triggers>
+                </ControlTemplate></Setter.Value></Setter></Style></Setter.Value></Setter>
+            <Setter Property="Template"><Setter.Value>
+              <ControlTemplate TargetType="ComboBox"><Grid>
+                <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                  <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border x:Name="f" Background="#F3F3F4" CornerRadius="10" BorderThickness="1" BorderBrush="Transparent"/>
+                    <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="f" Property="Background" Value="#EAEAEC"/></Trigger></ControlTemplate.Triggers></ControlTemplate></ToggleButton.Template></ToggleButton>
+                <Border x:Name="ring" CornerRadius="10" BorderThickness="2" BorderBrush="Transparent" IsHitTestVisible="False"/>
+                <DockPanel IsHitTestVisible="False" Margin="13,8,11,8"><TextBlock DockPanel.Dock="Right" Text="&#xE70D;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="10" Foreground="#6E6E73" VerticalAlignment="Center" Margin="9,0,0,0"/><ContentPresenter Content="{TemplateBinding SelectionBoxItem}" VerticalAlignment="Center"/></DockPanel>
+                <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True" Placement="Bottom" PopupAnimation="Fade" Focusable="False">
+                  <Border Background="White" CornerRadius="12" BorderBrush="#E4E4E7" BorderThickness="1" Margin="8,5,8,12" Padding="0,5" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}"><Border.Effect><DropShadowEffect BlurRadius="14" ShadowDepth="2" Opacity="0.16"/></Border.Effect>
+                    <ScrollViewer><ItemsPresenter/></ScrollViewer></Border></Popup>
+              </Grid><ControlTemplate.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="ring" Property="BorderBrush" Value="#2B62D9"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+          </Style>
+          <Style TargetType="ScrollBar">
+            <Setter Property="Width" Value="12"/><Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template"><Setter.Value>
+              <ControlTemplate TargetType="ScrollBar"><Grid Background="Transparent"><Track x:Name="PART_Track" IsDirectionReversed="True">
+                <Track.DecreaseRepeatButton><RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0" Focusable="False"/></Track.DecreaseRepeatButton>
+                <Track.IncreaseRepeatButton><RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False"/></Track.IncreaseRepeatButton>
+                <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border x:Name="t" Background="#CFCFD3" CornerRadius="3" Margin="3,2"/>
+                  <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="t" Property="Background" Value="#A9A9AE"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+              </Track></Grid></ControlTemplate></Setter.Value></Setter>
+          </Style>
+        </ResourceDictionary>
+        """);
 
     public static BitmapImage Logo()
     {

@@ -134,6 +134,7 @@ public sealed class AnswerWindow : Window
 {
     public AnswerWindow(string question, string answer, nint target)
     {
+        Resources.MergedDictionaries.Add(Ui.Styles);
         Title = "随便问"; Width = 470; SizeToContent = SizeToContent.Height; MaxHeight = 560; WindowStyle = WindowStyle.None; AllowsTransparency = true; Background = Brushes.Transparent; Topmost = true; ShowInTaskbar = false; ShowActivated = false; FontFamily = Ui.Font; ResizeMode = ResizeMode.NoResize;
         var text = new TextBox { Text = answer, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, BorderThickness = default, Background = Brushes.Transparent, FontSize = 14.5, Foreground = Ui.Ink, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 380 };
         TextBlock.SetLineHeight(text, 23);

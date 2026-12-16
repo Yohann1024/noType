@@ -2,9 +2,9 @@
 
 <h1 align="center">noType</h1>
 
-<p align="center">按住说，松开就是字。<br>自己用的开源 AI 语音输入法，支持 macOS 和 iOS。</p>
+<p align="center">按住说，松开就是字。<br>自己用的开源 AI 语音输入法，支持 macOS、Windows 和 iOS。</p>
 
-macOS 版默认在本机运行 Cohere Transcribe 2 Nano（MLX）转写，录音不离开电脑；再用你自己的 DeepSeek API key 把口语整理成能直接发出去的文字。没有账号，没有订阅，没有中间服务器。
+macOS 和 Windows 版默认在本机运行 Cohere Transcribe 2 Nano 转写，录音不离开电脑；再用你自己的 DeepSeek API key 把口语整理成能直接发出去的文字。没有账号，没有订阅，没有中间服务器。
 
 ## 功能
 
@@ -64,6 +64,28 @@ curl -fsSL https://raw.githubusercontent.com/Yohann1024/noType/main/install.sh |
 
 到「设置 → 音频」录 5 秒声音就行。第一次录入时会自动安装 sherpa-onnx，并从 GitHub 下载两个模型（共约 29 MB）。装好后，超过 33 秒的长录音也会在停顿处切分。
 
+## 安装 Windows 版
+
+到 [Releases](https://github.com/Yohann1024/noType/releases) 下载 `noType-Setup-*.exe`，双击安装，不需要管理员权限。更新也是装新的安装包，设置和历史会保留。支持 64 位 Windows 10（1809 以上）和 Windows 11。
+
+安装包没有代码签名，Windows 可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」。第一次打开会下载约 515 MB 的识别模型。
+
+| 按键 | 功能 |
+|---|---|
+| 按住右 `Alt` | 说话，松开结束；轻点一下进入免提，再点一下结束 |
+| 右 `Alt` + `空格` | 随便问 |
+| 右 `Alt` + 右 `Shift` | 翻译 |
+| `Ctrl` + `Alt` + `V` | 重贴上一条 |
+| `Esc` | 取消 |
+
+说话键可以在设置里换成右 Ctrl、F8 或 F9。
+
+Windows 版目前没有：边说边出字、自动写日历和提醒、声纹过滤、自动总结个人文风（可以手动写一条文风要求）。以管理员身份运行的程序里打不进字，这是 Windows 的限制。
+
+数据在 `%APPDATA%\noType`，识别模型在 `%LOCALAPPDATA%\noType`。API key 用 Windows 账户加密保存。
+
+自己编译：装好 .NET 10 SDK 后运行 `dotnet publish windows/NoType/NoType.csproj -c Release`，在 Mac 上也能编译。
+
 ## 安装 iOS 版
 
 iOS 版包含主应用和键盘扩展，需要完整的 Xcode 和 iOS 17 或更高版本。默认用 Apple 的语音识别，也可以切到 Cohere 云端。在键盘上点一下麦克风说话，按住再滑到语言上松手就是翻译，左下角的按钮用来代写或修改选中的文字。
@@ -113,6 +135,7 @@ macOS 版的数据都在 `~/Library/Application Support/ShuoXie`，包括录音�
 ```
 Sources/ShuoXie/         macOS 应用（Swift / SwiftUI）
 Resources/local_asr.py   本地转写与声纹过滤进程（MLX）
+windows/NoType           Windows 应用（C# / WPF，识别用 ONNX Runtime）
 iOS/App                  iOS 主应用
 iOS/Keyboard             iOS 键盘扩展
 iOS/Shared               主应用与键盘共享的代码
@@ -123,7 +146,7 @@ build.sh                 编译、签名、安装 macOS 版
 
 ## 致谢
 
-[Cohere Transcribe 2](https://docs.cohere.com/docs/transcribe)、[mlx-audio](https://github.com/Blaizzy/mlx-audio)、[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[3D-Speaker](https://github.com/modelscope/3D-Speaker)、[Silero VAD](https://github.com/snakers4/silero-vad)、[DeepSeek](https://www.deepseek.com/)
+[Cohere Transcribe 2](https://docs.cohere.com/docs/transcribe)、[mlx-audio](https://github.com/Blaizzy/mlx-audio)、[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（Windows 版用它导出的模型）、[ONNX Runtime](https://onnxruntime.ai/)、[3D-Speaker](https://github.com/modelscope/3D-Speaker)、[Silero VAD](https://github.com/snakers4/silero-vad)、[DeepSeek](https://www.deepseek.com/)
 
 交互方式参考了 Typeless 和 Wispr Flow。本项目是独立实现，与它们没有关联，也没有使用它们的代码或素材。
 

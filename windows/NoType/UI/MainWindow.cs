@@ -22,6 +22,7 @@ public sealed class MainWindow : Window
         _c = c;
         Title = "noType"; Width = 980; Height = 680; MinWidth = 820; MinHeight = 560; WindowStartupLocation = WindowStartupLocation.CenterScreen; FontFamily = Ui.Font; Background = Ui.Page; UseLayoutRounding = true; Icon = Ui.Logo();
         TextOptions.SetTextFormattingMode(this, TextFormattingMode.Ideal);
+        Resources.MergedDictionaries.Add(Ui.Styles);
         _later.Tick += (_, _) => { _later.Stop(); if (Store.Settings.OnboardingDone && !Typing) Render(); };
         Store.Changed += Soon; LocalAsr.Changed += Soon;
         Closing += (_, e) => { e.Cancel = !App.Quitting; Hide(); };
@@ -78,7 +79,7 @@ public sealed class MainWindow : Window
         var grow = $"学会 {learned.Count} 个词" + (s.OccupationTerms.Count > 0 ? $" · {s.Occupation}用词 {s.OccupationTerms.Count} 个" : "");
         DockPanel Use(string k, string n, string d) => Ui.Bar(Ui.Row(Ui.Text(n, bold: true).At(0, 0, 12), Ui.Text(d, 13, Ui.Sub)), Key(k));
         return Ui.Col(
-            Ui.Text("按住说，松开就是字。", 28, bold: true), Ui.Text($"在任何程序里按住{key}说话，松开就打进去", 14, Ui.Sub).At(0, 6, 0, 20),
+            Ui.Text("按住说，松开就是字。", 28, bold: true), Ui.Text($"在任何程序里按住{key} 说话，松开就打进去", 14, Ui.Sub).At(0, 6, 0, 20),
             todo.Count == 0 ? null : Ui.Group([.. todo]).At(0, 0, 0, 14), stats.At(0, 0, -10, 12),
             Ui.Box(Ui.Col(Ui.Bar(Ui.Row(Ui.Icon("", 15, Ui.Accent), Ui.Text("越用越懂你", 14.5, bold: true).At(8)), Ui.Text(grow, 12.5, Ui.Sub)), learned.Count == 0 ? Ui.Text("出字后直接在原处改掉错字，下次它就会写对。", 13, Ui.Sub).At(0, 10) : words)).At(0, 0, 0, 12),
             Ui.Group(Use(key, "听写", "按住说；或点一下开始，再点一下结束"), Use(key + " + 空格", "随便问", "选中文字说怎么改，或直接提问、代写"), Use(key + " + 右 Shift", "翻译", "说中文，打出" + s.TranslateTarget), Use("Ctrl + Alt + V", "重贴上一条", ""), Use("Esc", "取消", "")));
