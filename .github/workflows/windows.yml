@@ -58,4 +58,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/win-v')
         shell: bash
         env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh release create "$GITHUB_REF_NAME" windows/out/*.exe --title "noType Windows ${GITHUB_REF_NAME#win-v}" --notes-file windows/RELEASE.md
+        run: gh release create "$GITHUB_REF_NAME" windows/out/*.exe --prerelease --title "noType Windows ${GITHUB_REF_NAME#win-v}" --notes-file windows/RELEASE.md

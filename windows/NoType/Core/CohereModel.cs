@@ -22,6 +22,8 @@ public sealed class CohereModel : IDisposable
         // 物理核数通常是逻辑核的一半，开太多线程反而慢
         if (threads <= 0) threads = Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
         using var o = new SessionOptions { IntraOpNumThreads = threads, LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR };
+        // 没有 VNNI 指令的老 CPU 跑 int8 会溢出丢精度，开了这个就不会（慢一点）
+        o.AddSessionConfigEntry("session.x64quantprecision", "1");
         _enc = new InferenceSession(Path.Combine(dir, "cohere-encoder.int8.onnx"), o);
         _dec = new InferenceSession(Path.Combine(dir, "cohere-decoder.int8.onnx"), o);
         _cacheShape = _dec.InputMetadata["in_n_layer_self_k_cache"].Dimensions.Select(d => d > 0 ? (long)d : 1).ToArray();

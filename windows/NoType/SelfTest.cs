@@ -104,6 +104,7 @@ internal static class SelfTest
             Check($"识别 {Path.GetFileName(f)}", t.Length > 4, $"{x.Length / 16000.0:F1} 秒录音用时 {sw.ElapsedMilliseconds} 毫秒，{Environment.ProcessorCount} 核 → {t}");
         }
         Check("静音不瞎编", (await LocalAsr.Transcribe(new float[16000 * 3], "zh", false, default)).Trim().Length < 6);
+        _log.WriteLine($"CPU VNNI：{System.Runtime.Intrinsics.X86.AvxVnni.IsSupported || System.Runtime.Intrinsics.X86.Avx512F.IsSupported}，{Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER")}");
         _log.WriteLine($"内存 {Process.GetCurrentProcess().WorkingSet64 / 1_000_000} MB");
     }
 

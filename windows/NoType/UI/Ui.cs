@@ -76,7 +76,7 @@ internal static class Ui
     public static Button Primary(string t, Action a) => Make(Text(t, 14, Brushes.White, true), Ink, new Thickness(24, 10, 24, 10), 21, a);
     public static Button Soft(string t, Action a) => Make(Text(t, 13), Fill, new Thickness(14, 7, 14, 7), 16, a);
     public static Button Plain(string t, Action a, Brush? c = null) => Make(Text(t, 13, c ?? Link), Brushes.Transparent, new Thickness(6, 5, 6, 5), 6, a);
-    public static Button IconButton(string g, string tip, Action a) => Make(Icon(g, 14, Sub), Brushes.Transparent, new Thickness(8), 8, a, tip);
+    public static Button IconButton(string g, string tip, Action a, double radius = 8) => Make(Icon(g, 14, Sub), Brushes.Transparent, new Thickness(8), radius, a, tip);
     public static Button Chip(string t, bool on, Action a) => Make(Text(t, 13, on ? Brushes.White : Ink, on), on ? Ink : Fill, new Thickness(13, 6, 13, 6), 15, a).At(0, 0, 7, 7);
     public static Button Nav(string icon, string t, bool on, Action a)
     {

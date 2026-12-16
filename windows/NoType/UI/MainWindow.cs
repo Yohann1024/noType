@@ -185,7 +185,7 @@ public sealed class MainWindow : Window
                 Ui.Field("对文风的要求，比如：微信里句末不加句号", s.StyleRule, v => { s.StyleRule = v; Store.SaveSettings(); })),
             Ui.Head("语音识别"), Ui.Group(
                 Pick("在哪里识别", [("Local", "这台电脑（录音不上传）"), ("Cloud", "Cohere 云端")], s.Engine.ToString(), v => { s.Engine = Enum.Parse<Engine>(v); if (s.Engine == Engine.Local) _ = Quiet(LocalAsr.Prepare()); }),
-                s.Engine == Engine.Local ? Ui.Bar(Ui.Text(LocalAsr.Status.Length == 0 ? "未加载" : LocalAsr.Status, 13, Ui.Sub), LocalAsr.Ready ? null : Ui.Soft("重试", () => _ = Quiet(LocalAsr.Prepare()))) : Ui.Field("Cohere API key", s.CohereKey, v => { s.CohereKey = v; Store.SaveSettings(); }, true),
+                s.Engine == Engine.Local ? Ui.Bar(Ui.Text(LocalAsr.Status.Length == 0 ? "未加载" : LocalAsr.Status, 13, Ui.Sub), LocalAsr.Ready || (LocalAsr.Error.Length == 0 && LocalAsr.Status.Length > 0) ? null : Ui.Soft("重试", () => _ = Quiet(LocalAsr.Prepare()))) : Ui.Field("Cohere API key", s.CohereKey, v => { s.CohereKey = v; Store.SaveSettings(); }, true),
                 s.Engine == Engine.Local ? Ui.Field("模型下载慢？在这里填 GitHub 加速地址", s.ModelMirror, v => { s.ModelMirror = v; Store.SaveSettings(); }) : null),
             Ui.Head("其他"), Ui.Group(
                 Ui.Toggle("开机自动启动", null, Startup, v => Startup = v),

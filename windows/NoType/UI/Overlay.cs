@@ -48,7 +48,7 @@ public sealed class Overlay
 
     public void Hide() { _hide.Stop(); if (_w.IsVisible) _w.Hide(); }
 
-    private static Button Round(string icon, string tip, Brush bg, Action a) { var b = Ui.IconButton(icon, tip, a); b.Background = bg; ((TextBlock)b.Content).Foreground = Brushes.White; ((TextBlock)b.Content).FontSize = 11; b.Padding = new Thickness(8); return b; }
+    private static Button Round(string icon, string tip, Brush bg, Action a) { var b = Ui.IconButton(icon, tip, a, 14); b.Width = b.Height = 28; b.Background = bg; ((TextBlock)b.Content).Foreground = Brushes.White; ((TextBlock)b.Content).FontSize = 11; b.Padding = new Thickness(8); return b; }
 
     public void Recording(Mode m, bool free)
     {
