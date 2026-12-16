@@ -464,8 +464,9 @@ private struct HomeView: View {
     private var subtitleText: String {
         if st.settings.asrBackend == .local {
             switch localASR.state {
-            case .ready:
-                return "本地 Cohere Transcribe 2 Nano 就绪 · \(st.settings.deepseekModel)"
+            case .ready(let m):
+                let more = localASR.download.map { $0.error == nil ? " · 新模型下载中 \($0.percent)%" : "" } ?? ""
+                return "\(LocalASR.shortName(for: m)) 就绪 · \(st.settings.deepseekModel)\(more)"
             case .loading(let m), .installing(let m):
                 return m
             default:
@@ -1466,6 +1467,19 @@ private struct SettingsView: View {
                     HStack(spacing: 8) {
                         if isLocalBusy { ProgressView().controlSize(.small) }
                         Text(localASR.state.displayText).foregroundStyle(.secondary)
+                    }
+                }
+                if let d = localASR.download {
+                    LabeledContent(d.error == nil ? "正在后台下载" : "下载没完成") {
+                        HStack(spacing: 8) {
+                            if d.error == nil {
+                                ProgressView(value: Double(d.percent), total: 100).frame(width: 120)
+                                Text("\(d.percent)%，下完自动换上").foregroundStyle(.secondary)
+                            } else {
+                                Text("先继续用原来的模型").foregroundStyle(.secondary).help(d.error ?? "")
+                                Button("重试") { localASR.retryDownload() }
+                            }
+                        }
                     }
                 }
                 HStack {

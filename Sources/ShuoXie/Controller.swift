@@ -61,6 +61,9 @@ final class Controller {
         MemoryAssistant.shared.onActionToast = { [weak self] msg in
             DispatchQueue.main.async { self?.notify(.message(msg, isError: false), seconds: 3.6) }
         }
+        LocalASR.shared.onModelSwitched = { [weak self] name in
+            DispatchQueue.main.async { self?.notify(.message("新模型下好了，已换上 \(name)", isError: false), seconds: 3.6) }
+        }
         overlay.model.onUndoLearned = { [weak self] n in
             // 只撤掉刚学到的这个词；很早就在词典里的词不动
             AppState.shared.dictionary.removeAll { $0.word == n.word && $0.autoLearned && Date().timeIntervalSince($0.createdAt) < 120 }

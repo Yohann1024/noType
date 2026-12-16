@@ -71,14 +71,118 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
         FileManager.default.isExecutableFile(atPath: venvPythonURL.path)
     }
 
+    /// 权重全部下完才算已下载，下到一半不算
     func isModelCached(_ modelID: String) -> Bool {
-        let folder = "models--" + modelID.replacingOccurrences(of: "/", with: "--")
-        let hub = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".cache/huggingface/hub")
-            .appendingPathComponent(folder)
-            .appendingPathComponent("snapshots")
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: hub.path) else { return false }
-        return !items.isEmpty
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if modelID.hasPrefix("/"), fm.fileExists(atPath: modelID, isDirectory: &isDir) { return isDir.boolValue }
+        let root = fm.homeDirectoryForCurrentUser
+            .appendingPathComponent(".cache/huggingface/hub/models--" + modelID.replacingOccurrences(of: "/", with: "--") + "/snapshots")
+        for snap in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            guard fm.fileExists(atPath: snap.appendingPathComponent("config.json").path) else { continue }
+            if let d = try? Data(contentsOf: snap.appendingPathComponent("model.safetensors.index.json")),
+               let map = (try? JSONSerialization.jsonObject(with: d) as? [String: Any])?["weight_map"] as? [String: String] {
+                let files = Set(map.values)
+                if !files.isEmpty, files.allSatisfy({ fm.fileExists(atPath: snap.appendingPathComponent($0).path) }) { return true }
+            } else if let names = try? fm.contentsOfDirectory(atPath: snap.path),
+                      names.contains(where: { $0.hasSuffix(".safetensors") && fm.fileExists(atPath: snap.appendingPathComponent($0).path) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: 后台下载
+
+    struct Download: Equatable { var model: String; var percent: Int; var error: String? }
+    @Published private(set) var download: Download?
+    /// 新模型下好并换上以后通知一声
+    var onModelSwitched: ((String) -> Void)?
+    @MainActor private var downloadTask: Task<Bool, Never>?
+    @MainActor private var downloadProcess: Process?
+
+    /// 现在能用的模型：选中的还没下完，就先用已有的（优先正在用的那个）
+    private func usableModel(_ wanted: String) -> String? {
+        if isModelCached(wanted) { return wanted }
+        let current = ioQueue.sync { loadedModel }
+        if !current.isEmpty, isModelCached(current) { return current }
+        return Self.modelOptions.map(\.id).first(where: isModelCached)
+    }
+
+    /// 开一个单独的进程下载，不占用识别进程。重复调用会接上正在进行的那次
+    @MainActor @discardableResult
+    private func startDownload(_ model: String, hfMirror: String) -> Task<Bool, Never> {
+        if let t = downloadTask {
+            if download?.model == model { return t }
+            downloadProcess?.terminate()  // 换了别的模型，停掉旧的
+        }
+        download = Download(model: model, percent: 0)
+        let task = Task { @MainActor [weak self] () -> Bool in
+            guard let self else { return false }
+            let ok = await self.runDownload(model, hfMirror: hfMirror)
+            guard self.download?.model == model else { return false }  // 中途换了目标
+            self.downloadTask = nil
+            self.downloadProcess = nil
+            guard ok else { return false }
+            self.download = nil
+            let s = AppState.shared.settings
+            if s.asrBackend == .local, s.localASRModel == model {
+                let had = self.ioQueue.sync { self.loadedModel }
+                try? await self.loadModel(modelID: model, hfMirror: s.hfMirror)
+                if !had.isEmpty, had != model { self.onModelSwitched?(Self.shortName(for: model)) }
+            }
+            return true
+        }
+        downloadTask = task
+        return task
+    }
+
+    @MainActor private func runDownload(_ model: String, hfMirror: String) async -> Bool {
+        guard let script = try? scriptURL() else { return false }
+        let p = Process()
+        p.executableURL = venvPythonURL
+        p.arguments = ["-u", script.path, "--download", model]
+        p.environment = workerEnvironment(hfMirror: hfMirror)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        downloadProcess = p
+        var ok = false
+        do {
+            for try await line in out.fileHandleForReading.bytes.lines {
+                guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], download?.model == model else { continue }
+                if let pct = o["percent"] as? Int { download?.percent = pct }
+                if o["event"] as? String == "done" {
+                    ok = o["ok"] as? Bool ?? false
+                    if !ok { download?.error = o["error"] as? String ?? "" }
+                }
+            }
+        } catch {}
+        if !ok, download?.model == model, download?.error == nil { download?.error = "下载中断" }
+        return ok
+    }
+
+    /// 给出这次该用的模型：一个都没有时才等下载
+    private func prepareModel(_ wanted: String, hfMirror: String) async throws -> String {
+        if let use = usableModel(wanted) {
+            if use != wanted, await download?.error == nil { _ = await startDownload(wanted, hfMirror: hfMirror) }
+            return use
+        }
+        await setState(.loading("第一次使用，正在下载模型…"))
+        guard await startDownload(wanted, hfMirror: hfMirror).value else {
+            let msg = "模型下载失败：\(await download?.error ?? "请检查网络后重试")"
+            await setState(.error(msg))
+            throw ServiceError(message: msg)
+        }
+        return wanted
+    }
+
+    @MainActor func retryDownload() {
+        guard let d = download, d.error != nil else { return }
+        downloadTask = nil
+        download = nil
+        startDownload(d.model, hfMirror: AppState.shared.settings.hfMirror)
     }
 
     func refreshEnvironmentState() {
@@ -244,10 +348,11 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func loadModel(modelID: String, hfMirror: String = "") async throws {
+    func loadModel(modelID wanted: String, hfMirror: String = "") async throws {
         try await ensureEnvironment()
+        let modelID = try await prepareModel(wanted, hfMirror: hfMirror)
         try await ensureProcessRunning(hfMirror: hfMirror)
-        await setState(.loading(isModelCached(modelID) ? "正在加载本地模型…" : "首次使用，正在下载并加载模型…"))
+        await setState(.loading("正在加载本地模型…"))
         let resp = try await sendCommand([
             "cmd": "load",
             "model": modelID,
@@ -296,6 +401,7 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
     /// 本地转写音频文件（若传入已有 wav 路径则直接复用，否则落临时文件；若已启用声纹过滤则自动滤除旁人讲话）
     func transcribe(wav: Data, fileURL: URL? = nil, settings s: Settings) async throws -> String {
         try await ensureEnvironment()
+        let model = try await prepareModel(s.localASRModel, hfMirror: s.hfMirror)
         try await ensureProcessRunning(hfMirror: s.hfMirror)
 
         let targetURL: URL
@@ -313,15 +419,15 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
             if shouldCleanup { try? FileManager.default.removeItem(at: targetURL) }
         }
 
-        let needsLoad = ioQueue.sync { self.loadedModel != s.localASRModel }
+        let needsLoad = ioQueue.sync { self.loadedModel != model }
         if needsLoad {
-            await setState(.loading(isModelCached(s.localASRModel) ? "正在加载本地模型…" : "首次使用，正在下载模型权重…"))
+            await setState(.loading("正在加载本地模型…"))
         }
 
         var cmd: [String: Any] = [
             "cmd": "transcribe",
             "path": targetURL.path,
-            "model": s.localASRModel,
+            "model": model,
             "language": s.language,
             "transcript_mode": s.localTranscriptMode,
         ]
@@ -340,11 +446,11 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
 
         let elapsed = resp["elapsed"] as? Double
         let dropped = resp["dropped_segments"] as? Int ?? 0
-        ioQueue.sync { self.loadedModel = s.localASRModel }
+        ioQueue.sync { self.loadedModel = model }
         await MainActor.run {
             self.lastElapsed = elapsed
             self.lastDroppedBystanderSegments = dropped
-            self.state = .ready(model: s.localASRModel)
+            self.state = .ready(model: model)
         }
         let text = (resp["text"] as? String) ?? ""
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -376,6 +482,20 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func workerEnvironment(hfMirror: String) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        // 清理可能失效的临时代理证书环境变量，避免 httpx/ssl 报 [Errno 2] No such file or directory
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR", "PIP_CERT"] {
+            if let p = env[key], !FileManager.default.fileExists(atPath: p) { env.removeValue(forKey: key) }
+        }
+        env["HF_HUB_DISABLE_XET"] = "1"
+        env["TOKENIZERS_PARALLELISM"] = "false"
+        env["PYTHONUNBUFFERED"] = "1"
+        let mirror = hfMirror.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mirror.isEmpty { env["HF_ENDPOINT"] = mirror }
+        return env
+    }
+
     private func ensureProcessRunning(hfMirror: String) async throws {
         let trimmedMirror = hfMirror.trimmingCharacters(in: .whitespacesAndNewlines)
         let restartNeeded = ioQueue.sync { () -> Bool in
@@ -393,20 +513,7 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
             p.executableURL = URL(fileURLWithPath: pythonPath)
             p.arguments = ["-u", script.path]
 
-            var env = ProcessInfo.processInfo.environment
-            // 清理可能失效的临时代理证书环境变量，避免 httpx/ssl 报 [Errno 2] No such file or directory
-            for certKey in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_DIR", "PIP_CERT"] {
-                if let p = env[certKey], !FileManager.default.fileExists(atPath: p) {
-                    env.removeValue(forKey: certKey)
-                }
-            }
-            env["HF_HUB_DISABLE_XET"] = "1"
-            env["TOKENIZERS_PARALLELISM"] = "false"
-            env["PYTHONUNBUFFERED"] = "1"
-            if !trimmedMirror.isEmpty {
-                env["HF_ENDPOINT"] = trimmedMirror
-            }
-            p.environment = env
+            p.environment = workerEnvironment(hfMirror: trimmedMirror)
 
             let inPipe = Pipe()
             let outPipe = Pipe()

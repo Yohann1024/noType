@@ -322,7 +322,7 @@ class ASRWorker:
         for snap in candidates:
             cfg = os.path.join(snap, "config.json")
             weights = glob.glob(os.path.join(snap, "*.safetensors"))
-            if os.path.isfile(cfg) and any(os.path.isfile(w) for w in weights):
+            if os.path.isfile(cfg) and weights and _weights_complete(snap):
                 return snap
         return None
 
@@ -504,5 +504,53 @@ def main() -> None:
             send(err)
 
 
+def _weights_complete(snap: str) -> bool:
+    index = os.path.join(snap, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        with open(index, encoding="utf-8") as f:
+            names = set(json.load(f).get("weight_map", {}).values())
+        return bool(names) and all(os.path.isfile(os.path.join(snap, n)) for n in names)
+    return any(os.path.isfile(w) for w in glob.glob(os.path.join(snap, "*.safetensors")))
+
+
+def download(model_id: str) -> int:
+    """单独的下载进程：不占用识别进程，下载期间照常用旧模型。逐行输出进度 JSON。"""
+    import threading
+
+    from huggingface_hub import HfApi, constants, snapshot_download
+
+    total = 0
+    try:
+        info = HfApi().model_info(model_id, files_metadata=True)
+        total = sum(s.size or 0 for s in info.siblings)
+    except Exception:
+        pass
+    blobs = os.path.join(constants.HF_HUB_CACHE, "models--" + model_id.replace("/", "--"), "blobs")
+    stop = threading.Event()
+
+    def report() -> None:
+        while not stop.wait(1.0):
+            try:
+                done = sum(e.stat().st_size for e in os.scandir(blobs))
+            except OSError:
+                continue
+            if total:
+                send({"event": "progress", "percent": min(99, int(done * 100 / total))})
+
+    threading.Thread(target=report, daemon=True).start()
+    try:
+        snap = snapshot_download(model_id)
+        ok = _weights_complete(snap)
+        send({"event": "done", "ok": ok, "error": "" if ok else "模型文件不完整"})
+        return 0 if ok else 1
+    except Exception as exc:
+        send({"event": "done", "ok": False, "error": str(exc)[:200]})
+        return 1
+    finally:
+        stop.set()
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--download":
+        sys.exit(download(sys.argv[2]))
     main()
