@@ -138,6 +138,7 @@ struct Settings: Codable, Equatable {
     var occupation = ""
     var occupationTerms: [String] = []
     var occupationTermsFor = ""        // 词表对应的职业，和 occupation 不同说明要重新生成
+    var useIsland = true               // 随便问显示在刘海岛里
     var onboardingDone = false
     var onboardingStep = 0             // 中途退出后从这一步继续
 
@@ -181,6 +182,7 @@ struct Settings: Codable, Equatable {
         occupation = (try? c.decode(String.self, forKey: .occupation)) ?? d.occupation
         occupationTerms = (try? c.decode([String].self, forKey: .occupationTerms)) ?? d.occupationTerms
         occupationTermsFor = (try? c.decode(String.self, forKey: .occupationTermsFor)) ?? d.occupationTermsFor
+        useIsland = (try? c.decode(Bool.self, forKey: .useIsland)) ?? d.useIsland
         onboardingDone = (try? c.decode(Bool.self, forKey: .onboardingDone)) ?? d.onboardingDone
         onboardingStep = (try? c.decode(Int.self, forKey: .onboardingStep)) ?? d.onboardingStep
     }

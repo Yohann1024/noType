@@ -15,11 +15,13 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.3.1</string>
+	<string>0.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>4</string>
+	<string>5</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>noType 会按你说的去控制 Spotify、音乐和深色模式。</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>noType 会在你口述提到行程安排或取消行程时，自动帮你写入或取消日历日程。</string>
 	<key>NSCalendarsUsageDescription</key>

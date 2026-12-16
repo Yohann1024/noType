@@ -9,6 +9,7 @@ final class Controller {
     let hotkeys = HotkeyManager()
     let overlay = Overlay()
     let answerCard = AnswerCard()
+    @MainActor private(set) lazy var island = Island()
     private let recorder = Recorder()
     private var mode = Mode.dictate
     private var app = ""
@@ -45,6 +46,7 @@ final class Controller {
         recorder.onLevel = { [weak self] lv in
             guard let self, self.state == .recording else { return }
             self.overlay.model.push(level: lv)
+            if self.mode == .ask, let v = self.overlay.model.levels.last { MainActor.assumeIsolated { self.island.model.push(v) } }
             let secs = Int(self.recorder.duration)
             if self.overlay.model.elapsedSeconds != secs {
                 self.overlay.model.elapsedSeconds = secs
@@ -64,11 +66,35 @@ final class Controller {
         LocalASR.shared.onModelSwitched = { [weak self] name in
             DispatchQueue.main.async { self?.notify(.message("新模型下好了，已换上 \(name)", isError: false), seconds: 3.6) }
         }
+        overlay.redirect = { [weak self] s in
+            guard let self else { return false }
+            return MainActor.assumeIsolated { self.islandShows(s) }
+        }
+        MainActor.assumeIsolated {
+            island.onCancel = { [weak self] in self?.cancel(silent: false) }
+            island.onFinish = { [weak self] in self?.finish() }
+        }
         overlay.model.onUndoLearned = { [weak self] n in
             // 只撤掉刚学到的这个词；很早就在词典里的词不动
             AppState.shared.dictionary.removeAll { $0.word == n.word && $0.autoLearned && Date().timeIntervalSince($0.createdAt) < 120 }
             self?.overlay.show(.message("好，不记这个词", isError: false), autoHide: 1.4)
         }
+    }
+
+    // MARK: 刘海岛
+
+    /// 随便问的录音、思考、出错都显示在刘海岛里，不再弹底部悬浮条
+    @MainActor private func islandShows(_ s: OverlayModel.State) -> Bool {
+        // 已经回到空闲也要收尾，否则取消后会一直停在「在听」
+        guard mode == .ask, st.settings.useIsland, state != .idle || island.waiting else { return false }
+        switch s {
+        case .recording: island.listen(handsFree: overlay.model.handsFree)
+        case .processing: island.think()
+        case .message(let t, let isError): island.note(t, ok: !isError)
+        case .hidden: island.closeSoon()
+        case .learned: return false
+        }
+        return true
     }
 
     // MARK: 提醒排队
@@ -98,8 +124,10 @@ final class Controller {
         case .start(let m): start(m)
         case .switchMode(let m):
             guard state == .recording else { return }
+            if m == .ask { overlay.show(.hidden) }   // 先收起听写的悬浮条，换刘海岛上场
             mode = m
             overlay.model.mode = m
+            if m == .ask { overlay.show(.recording) }
             if m != .dictate {
                 stopLiveStreaming()
         activeCommitTask?.cancel()
@@ -107,7 +135,10 @@ final class Controller {
             }
             if m == .ask { selectionTask = Task { await TextIO.selectedText() } }
         case .handsFree:
-            if state == .recording { overlay.model.handsFree = true }
+            if state == .recording {
+                overlay.model.handsFree = true
+                if mode == .ask { overlay.show(.recording) }
+            }
         case .finish: finish()
         case .cancel(let silent): cancel(silent: silent)
         case .pasteLast: pasteLast()
@@ -506,9 +537,22 @@ final class Controller {
             let finalText = (mode == .dictate && out.kind == .insert && s.useContextAwareness)
                 ? TextIO.smartStitch(out.text, beforeCursor: context.beforeCursor, afterCursor: context.afterCursor)
                 : out.text
-            let historyItem = HistoryItem(mode: mode, raw: raw, text: finalText, app: app, duration: duration, audioFile: file)
+            var historyItem = HistoryItem(mode: mode, raw: raw, text: finalText, app: app, duration: duration, audioFile: file)
+            let onIsland = mode == .ask && s.useIsland
             switch out.kind {
+            case .action:
+                overlay.show(.hidden)
+                if onIsland { island.think() }
+                for (i, a) in out.actions.enumerated() {
+                    let r = await DesktopActions.run(a)
+                    historyItem.text = historyItem.text.isEmpty ? r.text : historyItem.text + "；" + r.text
+                    if onIsland {
+                        if r.dancing, let now = await Music.card() { island.music(now) } else { island.note(r.text, ok: r.ok) }
+                    } else { overlay.show(.message(r.text, isError: !r.ok), autoHide: 3) }
+                    if i < out.actions.count - 1 { try? await Task.sleep(nanoseconds: 900_000_000) }
+                }
             case .insert:
+                if onIsland { island.note(selText.isEmpty ? "写好了" : "改好了", ok: true) }
                 // 先收起悬浮条，再采集快照并粘贴（防止悬浮条或系统表情框干扰目标应用焦点）
                 overlay.show(out.warning.map { .message($0, isError: true) } ?? .hidden, autoHide: 3)
                 let beforeSnap = TextIO.focusedTextSnapshot()
@@ -531,9 +575,10 @@ final class Controller {
                 }
             case .answer:
                 overlay.show(.hidden)
-                answerCard.show(question: raw, answer: finalText)
+                if onIsland { island.answer(question: raw, finalText, target: targetApp) } else { answerCard.show(question: raw, answer: finalText) }
             case .search:
                 overlay.show(.hidden)
+                if onIsland { island.note("帮你搜「\(finalText)」", ok: true) }
                 var c = URLComponents(string: "https://www.google.com/search")!
                 c.queryItems = [URLQueryItem(name: "q", value: finalText)]
                 if let u = c.url { NSWorkspace.shared.open(u) }
@@ -553,10 +598,11 @@ final class Controller {
     }
 
     struct Output {
-        enum Kind { case insert, answer, search, cancelled }
+        enum Kind { case insert, answer, search, cancelled, action }
         var kind: Kind
         var text: String
         var warning: String?
+        var actions: [DeskAction] = []
     }
 
     /// 转写原文 → 最终输出。历史记录的「重试」也走这里
@@ -624,6 +670,24 @@ final class Controller {
             )
             return Output(kind: .insert, text: t)
         case .ask:
+            if let a = DeskAction.quick(raw) { return Output(kind: .action, text: "", actions: [a]) }
+            // 同时问两件事：是不是要操作电脑（很快）、正常该怎么回答。是操作就不用等后者
+            async let full = answer(raw: raw, app: app, context: context, selection: selection, clipboard: clipboard, settings: s, facts: facts, style: style)
+            let reply = try? await DeepSeek.chat(system: DeskAction.prompt, user: "<voice>\n\(raw)\n</voice>", json: true, fast: true, settings: s)
+            if let o = jsonObject(reply ?? ""), let list = o["actions"] as? [[String: Any]] {
+                let acts = list.compactMap(DeskAction.init(json:)).prefix(4)
+                if !acts.isEmpty { return Output(kind: .action, text: "", actions: Array(acts)) }
+            }
+            return try await full
+        }
+    }
+
+    private static func jsonObject(_ reply: String) -> [String: Any]? {
+        guard let a = reply.firstIndex(of: "{"), let b = reply.lastIndex(of: "}"), a < b else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(reply[a...b].utf8))) as? [String: Any]
+    }
+
+    private static func answer(raw: String, app: String, context: InputContext?, selection: String, clipboard: String, settings s: Settings, facts: [PersonalFact], style: StyleProfile) async throws -> Output {
             let hasSel = !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let sys = hasSel
                 ? Prompts.askWithSelection(app: app)
@@ -641,6 +705,5 @@ final class Controller {
             case "search": return Output(kind: .search, text: content)
             default: return Output(kind: .answer, text: content)
             }
-        }
     }
 }

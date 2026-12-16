@@ -1343,6 +1343,10 @@ private struct SettingsView: View {
             Toggle("纠正后自动加入词典", isOn: $st.settings.autoLearnDict)
             Toggle("自动写入或取消系统日历与提醒事项", isOn: $st.settings.autoMemorySchedule)
         }
+        Section("随便问") {
+            Toggle("从屏幕顶上的刘海长出来", isOn: $st.settings.useIsland)
+            Text("按 \(st.settings.scAsk.display) 说话。除了提问和代写，也能说「来点音乐」「放周杰伦的晴天」「声音小点」「打开计算器」。").font(.caption).foregroundStyle(.secondary)
+        }
         Section("应用") {
             Button("重新看一遍引导") { st.settings.onboardingStep = 0; st.settings.onboardingDone = false }
             Toggle("开机自动启动", isOn: $st.settings.launchAtLogin)

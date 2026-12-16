@@ -123,7 +123,11 @@ final class Overlay {
         panel.contentView = NSHostingView(rootView: PillView(m: model))
     }
 
-    func show(_ state: OverlayModel.State, autoHide: Double? = nil) {
+    /// 随便问时由刘海岛接手显示；返回 true 表示已经处理
+    var redirect: ((OverlayModel.State) -> Bool)?
+
+    func show(_ requested: OverlayModel.State, autoHide: Double? = nil) {
+        let state = redirect?(requested) == true ? .hidden : requested
         hideWork?.cancel()
         model.state = state
         if state == .hidden { panel.orderOut(nil); return }
