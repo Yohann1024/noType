@@ -11,7 +11,7 @@ macOS 版默认在本机运行 Cohere Transcribe 2 Nano（MLX）转写，录音�
 - **听写**：去口头语、处理中途改口（「去北京，不对，去郑州」只留「去郑州」）、补标点、多个要点自动分点
 - **随便问**：选中文字后说怎么改，直接替换；没选中时可以提问、代写或搜索
 - **翻译**：说中文，直接输出目标语言
-- **边说边出字**：可选，停顿一下就上屏一句（macOS 需使用本地引擎）
+- **边说边出字**：可选，停顿一下就上屏一句（Mac 版需使用本机的 Cohere 引擎）
 - **自动学习**：你改过的错字自动进词典，常用的标点和语气变成个人文风
 - **快捷短语**：说「我的邮箱」，直接展开成完整内容
 - **上下文感知**：参考窗口标题和光标前后的文字，修正专有名词，按应用调整语气
@@ -34,10 +34,9 @@ macOS 版默认在本机运行 Cohere Transcribe 2 Nano（MLX）转写，录音�
 
 ## 安装 macOS 版
 
-需要 Apple 芯片的 Mac、macOS 14 或更高版本、Xcode，以及 [uv](https://docs.astral.sh/uv/)（用来装本地转写环境）。
+需要 Apple 芯片的 Mac、macOS 14 或更高版本、Xcode，以及 [Homebrew](https://brew.sh/)（用来自动安装 [uv](https://docs.astral.sh/uv/)，已经有 uv 就不需要）。
 
 ```bash
-brew install uv
 git clone https://github.com/Yohann1024/noType.git
 cd noType
 ./build.sh --install
@@ -49,7 +48,7 @@ cd noType
 
 1. 允许**麦克风**和**辅助功能**权限。辅助功能用来监听快捷键、把文字输入到其他应用。
 2. 在「设置 → AI 引擎」填 [DeepSeek API key](https://platform.deepseek.com/)。不填也能听写，但输出的是没整理过的原文，翻译、随便问和日程用不了。
-3. 初始化本地转写环境。首次会下载约 565 MB 的模型；下载慢可以在设置里填 Hugging Face 镜像地址。
+3. 按住 `Fn` 说第一句话。noType 会自动安装 Python 环境和 mlx-audio，并下载约 565 MB 的转写模型，等它完成就会出字，以后不用再装。需要能访问 GitHub 和 Hugging Face；模型下载慢可以在设置里填镜像地址。
 
 不想在本地跑，可以把转写引擎切到 Cohere 云端，填 Cohere API key。
 
@@ -78,7 +77,7 @@ DEVELOPMENT_TEAM=你的团队ID xcodegen generate
 
 | 内容 | 去向 |
 |---|---|
-| 录音 | macOS 本地引擎：不上传。Cohere 云端：上传到 Cohere。iOS 默认引擎：由 Apple 语音识别处理，设备支持时只在本机识别，否则可能发给 Apple |
+| 录音 | Mac 版默认在本机运行开源的 Cohere Transcribe 2 Nano，不上传。切到 Cohere 云端时上传到 Cohere。iOS 版默认用 Apple 语音识别，设备支持时只在本机识别，否则可能发给 Apple |
 | 转写文字，以及你对结果的手动修改 | DeepSeek，用于整理、翻译、问答和自动学习 |
 | 窗口标题、光标前后的文字 | DeepSeek，可在设置里关闭上下文感知 |
 | 词典、快捷短语、文风样本、个人记忆 | DeepSeek，随整理请求一起发送 |

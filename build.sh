@@ -3,6 +3,22 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# 本地转写环境由应用用 uv 安装；安装时缺 uv 就用 Homebrew 补上（查找位置与应用内一致）
+if [ "${1:-}" = "--install" ]; then
+  HAS_UV=""
+  for p in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv /usr/local/bin/uv "$HOME/.cargo/bin/uv"; do
+    if [ -x "$p" ]; then HAS_UV=1; fi
+  done
+  if [ -z "$HAS_UV" ]; then
+    if command -v brew >/dev/null 2>&1; then
+      echo "缺少 uv，正在用 Homebrew 安装…"
+      brew install uv
+    else
+      echo "提示：本地转写需要 uv，请先安装：https://docs.astral.sh/uv/" >&2
+    fi
+  fi
+fi
+
 swift build -c release
 APP="build/noType.app"
 rm -rf "$APP" "build/说写.app"

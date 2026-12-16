@@ -143,7 +143,8 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
                 args: [
                     "pip", "install",
                     "--python", self.venvPythonURL.path,
-                    "mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git",
+                    // 固定在实测可用的提交，避免上游更新影响新安装
+                    "mlx-audio @ git+https://github.com/Blaizzy/mlx-audio.git@1e3eb780dc1f35913170c174988257a244d13246",
                     "soundfile",
                 ]
             )
