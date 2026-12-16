@@ -57,17 +57,7 @@ cd noType
 
 ### 可选：启用声纹过滤
 
-声纹过滤的依赖和模型不会自动安装。本地转写环境初始化完成后运行：
-
-```bash
-DATA="$HOME/Library/Application Support/ShuoXie"
-uv pip install --python "$DATA/local-asr-venv/bin/python" sherpa-onnx
-mkdir -p "$DATA/models"
-curl -L -o "$DATA/models/campplus_sv_zh_en.onnx" https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
-curl -L -o "$DATA/models/silero_vad.onnx" https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx
-```
-
-重启 noType，再到「设置 → 音频」录入声纹。这两个模型也会让超过 33 秒的长录音在停顿处切分。
+到「设置 → 音频」录 5 秒声音就行。第一次录入时会自动安装 sherpa-onnx，并从 GitHub 下载两个模型（共约 29 MB）。装好后，超过 33 秒的长录音也会在停顿处切分。
 
 ## 安装 iOS 版
 

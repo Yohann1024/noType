@@ -113,6 +113,14 @@ enum SnippetMatcher {
         return nil
     }
 
+    /// 输出里由快捷短语展开出来的总字数（判断「输出是否过长」时要扣掉这部分）
+    static func expandedLength(in text: String, snippets: [VoiceSnippet]) -> Int {
+        snippets.reduce(0) { sum, s in
+            guard !s.expansion.isEmpty else { return sum }
+            return sum + (text.components(separatedBy: s.expansion).count - 1) * s.expansion.count
+        }
+    }
+
     static func inlineExpand(_ text: String, snippets: [VoiceSnippet]) -> String {
         guard !snippets.isEmpty else { return text }
         var out = text

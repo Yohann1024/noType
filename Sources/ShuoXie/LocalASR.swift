@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// 本地 Cohere Transcribe 2 Nano (MLX) 常驻推理进程管理器。
 /// 通过 stdin/stdout JSON-Lines 协议与 `local_asr.py` 通信：
@@ -152,6 +153,52 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
         try await task.value
     }
 
+    private static let voiceprintModels: [(file: String, url: String, sha256: String)] = [
+        ("silero_vad.onnx",
+         "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+         "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"),
+        ("campplus_sv_zh_en.onnx",
+         "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+         "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"),
+    ]
+
+    /// 首次录入声纹时自动补齐 sherpa-onnx 和两个模型（约 29 MB），已装好则直接返回
+    private func ensureVoiceprintComponents(onProgress: @escaping @MainActor (String) -> Void) async throws {
+        let fm = FileManager.default
+        // 先装依赖再放模型：转写进程看到模型就会加载 sherpa-onnx，顺序反了会报错
+        let libDir = AppState.shared.localVenvDir.appendingPathComponent("lib")
+        let pythons = (try? fm.contentsOfDirectory(atPath: libDir.path)) ?? []
+        let installed = pythons.contains {
+            fm.fileExists(atPath: libDir.appendingPathComponent("\($0)/site-packages/sherpa_onnx").path)
+        }
+        if !installed {
+            guard let uv = findUVExecutable() else {
+                throw ServiceError(message: "未找到 uv，请先在终端安装 uv（brew install uv）后重试")
+            }
+            await onProgress("首次使用，正在安装声纹组件…")
+            try await runShellCommand(uv, args: ["pip", "install", "--python", venvPythonURL.path, "sherpa-onnx"])
+        }
+
+        let modelsDir = AppState.shared.dir.appendingPathComponent("models")
+        try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+        for m in Self.voiceprintModels {
+            let dest = modelsDir.appendingPathComponent(m.file)
+            if fm.fileExists(atPath: dest.path) { continue }
+            await onProgress("首次使用，正在下载声纹模型（共约 29 MB）…")
+            let (tmp, resp) = try await URLSession.shared.download(from: URL(string: m.url)!)
+            defer { try? fm.removeItem(at: tmp) }
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                throw ServiceError(message: "声纹模型下载失败，请检查能否访问 GitHub 后重试")
+            }
+            let digest = SHA256.hash(data: try Data(contentsOf: tmp)).map { String(format: "%02x", $0) }.joined()
+            guard digest == m.sha256 else {
+                throw ServiceError(message: "声纹模型校验不通过，请重试")
+            }
+            try fm.moveItem(at: tmp, to: dest)
+        }
+        await onProgress("")
+    }
+
     private func runShellCommand(_ exe: String, args: [String]) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -223,8 +270,9 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
     }
 
     /// 录入用户专属声纹（传入 1 个或多个 WAV 文件路径，提取 CAM++ 192 维声纹并保存到 voiceprint.json）
-    func enrollVoiceprint(wavURLs: [URL], hfMirror: String = "") async throws -> (segments: Int, seconds: Double) {
+    func enrollVoiceprint(wavURLs: [URL], hfMirror: String = "", onProgress: @escaping @MainActor (String) -> Void = { _ in }) async throws -> (segments: Int, seconds: Double) {
         try await ensureEnvironment()
+        try await ensureVoiceprintComponents(onProgress: onProgress)
         try await ensureProcessRunning(hfMirror: hfMirror)
         let resp = try await sendCommand([
             "cmd": "enroll_voiceprint",

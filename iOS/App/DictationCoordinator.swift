@@ -279,7 +279,7 @@ final class DictationCoordinator: ObservableObject {
                 return ("", false, true)
             }
             let expandedOut = SnippetMatcher.inlineExpand(polished, snippets: st.snippets)
-            let maxAllowed = max(raw.count * 3 + 60, (st.snippets.map(\.expansion.count).max() ?? 0) + raw.count + 80)
+            let maxAllowed = raw.count * 3 + 60 + SnippetMatcher.expandedLength(in: expandedOut, snippets: st.snippets)
             if expandedOut.count > maxAllowed { return (raw, false, false) }
             return (expandedOut, false, false)
 

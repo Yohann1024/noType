@@ -1478,7 +1478,7 @@ private struct SettingsView: View {
             defer { vpBusy = false; try? FileManager.default.removeItem(at: tmp) }
             do {
                 try wav.write(to: tmp)
-                let res = try await localASR.enrollVoiceprint(wavURLs: [tmp], hfMirror: st.settings.hfMirror)
+                let res = try await localASR.enrollVoiceprint(wavURLs: [tmp], hfMirror: st.settings.hfMirror) { vpMessage = $0 }
                 vpMessage = String(format: "声纹录入成功（%.1f 秒）", res.seconds)
             } catch {
                 vpMessage = "声纹录入失败：\(error.localizedDescription)"
@@ -1499,7 +1499,7 @@ private struct SettingsView: View {
         Task { @MainActor in
             defer { vpBusy = false }
             do {
-                let res = try await localASR.enrollVoiceprint(wavURLs: list, hfMirror: st.settings.hfMirror)
+                let res = try await localASR.enrollVoiceprint(wavURLs: list, hfMirror: st.settings.hfMirror) { vpMessage = $0 }
                 vpMessage = String(format: "已从 %d 条录音提取声纹（%.1f 秒）", list.count, res.seconds)
             } catch {
                 vpMessage = "提取失败：\(error.localizedDescription)"

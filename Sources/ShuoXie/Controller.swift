@@ -564,7 +564,7 @@ final class Controller {
                 }
                 let finalOut = SnippetMatcher.inlineExpand(t, snippets: snippets)
                 // 整理结果比原文长出一大截（且不含快捷短语展开），多半是模型在答题而不是整理，退回原文
-                let maxAllowed = max(raw.count * 3 + 60, snippets.map(\.expansion.count).max() ?? 0 + raw.count + 80)
+                let maxAllowed = raw.count * 3 + 60 + SnippetMatcher.expandedLength(in: finalOut, snippets: snippets)
                 if finalOut.count > maxAllowed { return Output(kind: .insert, text: raw) }
                 return Output(kind: .insert, text: finalOut)
             } catch {
