@@ -1521,12 +1521,7 @@ private struct SettingsView: View {
             return
         }
         vpMessage = ""
-        do {
-            try vpRecorder.start(micUID: st.settings.micUID, voiceIsolation: false)
-        } catch {
-            vpMessage = "无法启动麦克风：\(error.localizedDescription)"
-            return
-        }
+        vpRecorder.start(micUID: st.settings.micUID, voiceIsolation: false) { vpMessage = $0 }
         vpRecording = true
         vpCountdown = 5
         Task { @MainActor in

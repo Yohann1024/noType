@@ -1,12 +1,28 @@
 import AppKit
 import AVFoundation
+import Combine
 
 /// 一次语音输入的全过程：录音 → 转写（本地 MLX / 云端 Cohere）→ 润色/翻译/问答 → 输入到光标处 → 监听纠正自动学习
 final class Controller {
     enum State { case idle, recording, processing }
-    private(set) var state = State.idle
+    private(set) var state = State.idle {
+        didSet {
+            hotkeys.processing = state == .processing
+            if state == .idle, queued != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.startQueued() } }
+        }
+    }
+    /// 上一句还在整理时又按了快捷键：记下来，一整理完马上开始录
+    private var queued: (mode: Mode, handsFree: Bool)?
+
+    private func startQueued() {
+        guard state == .idle, let q = queued else { return }
+        queued = nil
+        start(q.mode)
+        if q.handsFree, state == .recording { handle(.handsFree) }
+    }
 
     let hotkeys = HotkeyManager()
+    private var settingsSync: AnyCancellable?
     let overlay = Overlay()
     let answerCard = AnswerCard()
     @MainActor private(set) lazy var island = Island()
@@ -15,6 +31,7 @@ final class Controller {
     private var app = ""
     private var targetApp: NSRunningApplication?
     private var inputContext = InputContext()
+    private var round = 0
     private var selectionTask: Task<String, Never>?
     private var work: Task<Void, Never>?
     private var streamTask: Task<Void, Never>?
@@ -39,7 +56,9 @@ final class Controller {
 
     init() {
         hotkeys.handler = { [weak self] a in self?.handle(a) }
-        hotkeys.isProcessing = { [weak self] in self?.state == .processing }
+        hotkeys.update(AppState.shared.settings)
+        settingsSync = AppState.shared.$settings.sink { [weak self] in self?.hotkeys.update($0) }
+        TextIO.limitWait()
         hotkeys.onSubmitKey = { CorrectionMonitor.shared.captureBeforeSubmit() }
         overlay.model.onCancel = { [weak self] in self?.cancel(silent: false) }
         overlay.model.onConfirm = { [weak self] in self?.finish() }
@@ -120,6 +139,15 @@ final class Controller {
     }
 
     private func handle(_ a: HotkeyManager.Action) {
+        if state == .processing, queued != nil {
+            switch a {
+            case .switchMode(let m): queued?.mode = m; return
+            case .handsFree: queued?.handsFree = true; return
+            case .finish: queued = nil; return
+            case .cancel(let silent): queued = nil; if silent { return }
+            default: break
+            }
+        }
         switch a {
         case .start(let m): start(m)
         case .switchMode(let m):
@@ -139,14 +167,15 @@ final class Controller {
                 overlay.model.handsFree = true
                 if mode == .ask { overlay.show(.recording) }
             }
-        case .finish: finish()
-        case .cancel(let silent): cancel(silent: silent)
+        case .finish: finish(fromKeys: true)
+        case .cancel(let silent): cancel(silent: silent, fromKeys: true)
         case .pasteLast: pasteLast()
         }
     }
 
     func start(_ m: Mode) {
-        guard state == .idle else { return }
+        if state == .processing { queued = (m, false); return }
+        guard state == .idle else { finish(); return }   // 已经在录：按一下就当结束，不会卡住
         // 开始新录音前，先收尾上一次的纠正监听
         CorrectionMonitor.shared.finalizeNow()
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
@@ -165,16 +194,23 @@ final class Controller {
 
         mode = m
         targetApp = NSWorkspace.shared.frontmostApplication
-        inputContext = st.settings.useContextAwareness ? TextIO.captureInputContext() : InputContext(appName: TextIO.frontAppName)
-        app = inputContext.appName.isEmpty ? TextIO.frontAppName : inputContext.appName
+        app = TextIO.frontAppName
+        inputContext = InputContext(appName: app)
         selectionTask = m == .ask ? Task { await TextIO.selectedText() } : nil
         answerCard.close()
-        do {
-            try recorder.start(micUID: st.settings.micUID, voiceIsolation: st.settings.voiceIsolation)
-        } catch {
-            hotkeys.reset()
-            overlay.show(.message(error.localizedDescription, isError: true), autoHide: 2.5)
-            return
+        recorder.start(micUID: st.settings.micUID, voiceIsolation: st.settings.voiceIsolation) { [weak self] msg in
+            guard let self, self.state == .recording else { return }
+            self.cancel(silent: true)
+            self.overlay.show(.message(msg, isError: true), autoHide: 2.5)
+        }
+        // 读当前窗口要等别的软件回话，放到后台，不耽误开始录音
+        round += 1
+        if st.settings.useContextAwareness {
+            let r = round
+            Task.detached(priority: .userInitiated) {
+                let c = TextIO.captureInputContext()
+                await MainActor.run { [weak self] in if let self, self.round == r, self.state == .recording { self.inputContext = c } }
+            }
         }
         state = .recording
         DeepSeek.prewarm(settings: st.settings)  // 趁说话时先连好，松手后更快出字
@@ -301,9 +337,10 @@ final class Controller {
         TextIO.insert(stitched, targetApp: targetApp)
     }
 
-    func finish() {
+    /// fromKeys：按键那边已经自己归位，这时再归位会把用户紧接着按的下一次冲掉
+    func finish(fromKeys: Bool = false) {
         guard state == .recording else { return }
-        hotkeys.reset()
+        if !fromKeys { hotkeys.reset() }
         muteWork?.cancel()
         muteWork = nil
         let wasStreaming = isLiveStreamingActive
@@ -442,8 +479,8 @@ final class Controller {
         }
     }
 
-    func cancel(silent: Bool) {
-        hotkeys.reset()
+    func cancel(silent: Bool, fromKeys: Bool = false) {
+        if !fromKeys { hotkeys.reset() }
         muteWork?.cancel()
         muteWork = nil
         stopSoundWork?.cancel()

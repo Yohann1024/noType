@@ -236,6 +236,9 @@ enum TextIO {
     }
 
     /// 采集当前窗口标题和光标前后文（自动跳过密码框）
+    /// 别的软件卡住时最多等 0.6 秒，默认会等 6 秒
+    static func limitWait() { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.6) }
+
     static func captureInputContext() -> InputContext {
         let front = NSWorkspace.shared.frontmostApplication
         let appName = front?.localizedName ?? ""

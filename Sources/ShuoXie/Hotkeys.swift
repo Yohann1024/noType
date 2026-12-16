@@ -18,10 +18,18 @@ final class HotkeyManager {
     }
 
     var handler: ((Action) -> Void)?
+    // 按键监听跑在自己的线程上，主线程再忙也不会漏掉按下和松开；下面的状态都要拿着锁访问
+    private let lock = NSRecursiveLock()
+    private func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
+    private var _processing = false
     /// 是否正在处理（转写/润色中），用来让 Esc 能取消
-    var isProcessing: (() -> Bool)?
-    /// 设置页录制新快捷键时使用
-    var capture: ((Shortcut?) -> Void)?
+    var processing: Bool { get { locked { _processing } } set { locked { _processing = newValue } } }
+    private var _capture: ((Shortcut?) -> Void)?
+    /// 设置页录制新快捷键时使用，在主线程回调
+    var capture: ((Shortcut?) -> Void)? { get { locked { _capture } } set { locked { _capture = newValue } } }
+    private var s = Settings()
+    /// 设置改了之后同步一份过来
+    func update(_ new: Settings) { locked { s = new } }
     /// 用户按下回车（发送消息/确认）时的只读回调，用于提交前捕获手动纠正
     var onSubmitKey: (() -> Void)?
     private(set) var running = false
@@ -39,35 +47,58 @@ final class HotkeyManager {
     private var tap: CFMachPort?
     private let tapThreshold = 0.35
 
-    private var s: Settings { AppState.shared.settings }
-
     func start() -> Bool {
         guard tap == nil else { return true }
         let mask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
         let cb: CGEventTapCallBack = { _, type, event, refcon in
             let me = Unmanaged<HotkeyManager>.fromOpaque(refcon!).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = me.tap { CGEvent.tapEnable(tap: t, enable: true) }
+                me.recover()
                 return Unmanaged.passUnretained(event)
             }
-            return me.handle(type, event) ? nil : Unmanaged.passUnretained(event)
+            return me.locked({ me.handle(type, event) }) ? nil : Unmanaged.passUnretained(event)
         }
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                         eventsOfInterest: CGEventMask(mask), callback: cb,
                                         userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
         tap = t
         let src = CFMachPortCreateRunLoopSource(nil, t, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
+        let th = Thread {
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+            CGEvent.tapEnable(tap: t, enable: true)
+            CFRunLoopRun()
+        }
+        th.name = "noType.hotkeys"
+        th.qualityOfService = .userInteractive
+        th.start()
         running = true
+        // 睡眠唤醒后系统偶尔会悄悄停掉监听，隔几秒看一眼
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+            if !CGEvent.tapIsEnabled(tap: t) { self?.recover() }
+        }
         return true
     }
 
+    /// 监听被系统停过：重新打开，并按键盘现在的真实状态补上漏掉的松手
+    private func recover() {
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
+        resync(HotkeyManager.modsFrom(CGEventSource.flagsState(.combinedSessionState)))
+    }
+
+    func resync(_ now: UInt) {
+        locked {
+            swallowKey = nil
+            // 只补松开，不补按下，免得凭空开始录音
+            if now & mods != mods { _ = flagsChanged(now & mods, keycode: -1) }
+            swallowFnRelease = swallowFnRelease && now & Shortcut.fn != 0
+        }
+    }
+
     /// 外部（悬浮条按钮、菜单）结束或取消后，把状态机拉回空闲
-    func reset() { phase = .idle; combo = false }
+    func reset() { locked { phase = .idle; combo = false } }
 
     /// 外部（悬浮条按钮）发起免提录音时同步状态
-    func enterHandsFree() { phase = .handsFree }
+    func enterHandsFree() { locked { phase = .handsFree } }
 
     private static func modsFrom(_ f: CGEventFlags) -> UInt {
         var m: UInt = 0
@@ -80,7 +111,7 @@ final class HotkeyManager {
     }
 
     /// 返回 true 表示吞掉这个事件
-    private func handle(_ type: CGEventType, _ e: CGEvent) -> Bool {
+    func handle(_ type: CGEventType, _ e: CGEvent) -> Bool {
         // 放行「说写」自己合成的 ⌘V / ⌘C 事件，避免误拦截
         if e.getIntegerValueField(.eventSourceUserData) == TextIO.syntheticEventTag {
             return false
@@ -113,13 +144,13 @@ final class HotkeyManager {
         let pressed = new & ~old != 0
         let fnReleased = (old & Shortcut.fn != 0) && (new & Shortcut.fn == 0)
 
-        if let cap = capture {
+        if let cap = _capture {
             if pressed { capturePeak |= new }
             if new == 0, capturePeak != 0 {
                 let sc = Shortcut(mods: capturePeak, key: nil)
                 capturePeak = 0
-                capture = nil
-                cap(sc)
+                _capture = nil
+                DispatchQueue.main.async { cap(sc) }
             }
             return isFnKey(keycode)
         }
@@ -133,7 +164,7 @@ final class HotkeyManager {
 
         switch phase {
         case .idle:
-            guard pressed, isProcessing?() != true else { return shouldSwallow }
+            guard pressed else { return shouldSwallow }
             // 先配更具体的组合，再配听写键
             let candidates: [(Shortcut, Mode)] = [(s.scTranslate, .translate), (s.scAsk, .ask), (s.scDictate, .dictate)]
             for (sc, mode) in candidates where sc.key == nil && sc.mods != 0 && sc.mods == new {
@@ -193,16 +224,17 @@ final class HotkeyManager {
     private func keyDown(_ code: Int) -> Bool {
         if swallowKey == code { return true }  // 被吞键的自动重复
 
-        if let cap = capture {
-            capture = nil
+        if let cap = _capture {
+            _capture = nil
             capturePeak = 0
             swallowKey = code
-            cap(code == 53 ? nil : Shortcut(mods: mods, key: code))
+            let got = code == 53 ? nil : Shortcut(mods: mods, key: code)
+            DispatchQueue.main.async { cap(got) }
             return true
         }
 
         // Esc 取消
-        if code == 53, phase != .idle || isProcessing?() == true {
+        if code == 53, phase != .idle || _processing {
             phase = .idle
             swallowKey = code
             emit(.cancel(silent: false))
@@ -244,7 +276,6 @@ final class HotkeyManager {
                 emit(.pasteLast)
                 return true
             }
-            guard isProcessing?() != true else { return false }
             // 用户把功能键改成了「修饰键 + 普通键」：按一下开始，再按听写键结束
             for (sc, mode) in [(s.scTranslate, Mode.translate), (s.scAsk, Mode.ask), (s.scDictate, Mode.dictate)] where match(sc) {
                 phase = .handsFree

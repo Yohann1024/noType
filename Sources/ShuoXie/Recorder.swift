@@ -21,6 +21,17 @@ enum AudioDevices {
         return v.takeRetainedValue() as String
     }
 
+    static func defaultInput() -> AudioDeviceID {
+        var d = AudioDeviceID(0)
+        _ = get(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, &d)
+        return d
+    }
+
+    static func inputRate(_ id: AudioDeviceID) -> Double {
+        var f = AudioStreamBasicDescription()
+        return get(id, kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeInput, &f) ? f.mSampleRate : 0
+    }
+
     static func inputs() -> [AudioDevice] {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
                                               mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
@@ -65,6 +76,9 @@ enum AudioDevices {
 /// 录音：统一转成 16 kHz 单声道 16 位 WAV，体积小，转写接口直接收
 final class Recorder {
     private var engine: AVAudioEngine?
+    private var direct: (dev: AudioDeviceID, proc: AudioDeviceIOProcID)?
+    private let control = DispatchQueue(label: "noType.mic.control", qos: .userInteractive)
+    private var take = 0   // 第几次录音，晚到的声音不会混进下一次
     private var pcm = Data()
     private let lock = NSLock()
     private let sampleRate = 16000.0
@@ -92,9 +106,68 @@ final class Recorder {
         return (prepared.wav, end, dur)
     }
 
-    func start(micUID: String, voiceIsolation: Bool = true) throws {
-        stopEngine()
-        lock.lock(); pcm = Data(); lock.unlock()
+    /// 立刻返回，麦克风在后台打开；打不开时在主线程回调 onFail
+    func start(micUID: String, voiceIsolation: Bool = true, onFail: ((String) -> Void)? = nil) {
+        lock.lock()
+        take += 1
+        let t = take
+        pcm = Data()
+        lock.unlock()
+        control.async { [self] in
+            closeMic()
+            guard isCurrent(t) else { return }
+            do {
+                if voiceIsolation { try openIsolated(micUID: micUID, take: t) } else { try openDirect(micUID: micUID, take: t) }
+                if !isCurrent(t) { closeMic() }
+            } catch {
+                closeMic()
+                DispatchQueue.main.async { if self.isCurrent(t) { onFail?(error.localizedDescription) } }
+            }
+        }
+    }
+
+    private func isCurrent(_ t: Int) -> Bool { lock.lock(); defer { lock.unlock() }; return t == take }
+
+    private func fail(_ m: String) -> NSError { NSError(domain: "ShuoXie", code: 1, userInfo: [NSLocalizedDescriptionKey: m]) }
+
+    /// 直接打开选中的麦克风。AVAudioEngine 会先碰一遍所有设备，有 iPhone 连续互通麦克风时要卡 3 秒多
+    private func openDirect(micUID: String, take t: Int) throws {
+        var dev = AudioDeviceID(0)
+        if !micUID.isEmpty, let d = AudioDevices.inputs().first(where: { $0.uid == micUID }) { dev = d.id } else { dev = AudioDevices.defaultInput() }
+        guard dev != 0 else { throw fail("找不到可用的麦克风") }
+        let outFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true)!
+        var conv: AVAudioConverter?
+        var rate = 0.0
+        var blocks = 0
+        var id: AudioDeviceIOProcID?
+        let st = AudioDeviceCreateIOProcIDWithBlock(&id, dev, DispatchQueue(label: "noType.mic", qos: .userInteractive)) { [weak self] _, input, _, _, _ in
+            guard let self else { return }
+            let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+            guard let b = list.first(where: { $0.mData != nil && $0.mDataByteSize > 0 }), let raw = b.mData else { return }
+            // 蓝牙麦刚打开时会换采样率，所以隔一会儿核对一次
+            if conv == nil || blocks % 8 == 0 {
+                let now = AudioDevices.inputRate(dev)
+                if now > 0, now != rate, let f = AVAudioFormat(standardFormatWithSampleRate: now, channels: 1) { rate = now; conv = AVAudioConverter(from: f, to: outFmt) }
+            }
+            blocks += 1
+            let ch = max(1, Int(b.mNumberChannels)), frames = Int(b.mDataByteSize) / MemoryLayout<Float>.size / ch
+            guard let conv, frames > 0, let mono = AVAudioPCMBuffer(pcmFormat: conv.inputFormat, frameCapacity: AVAudioFrameCount(frames)), let dst = mono.floatChannelData?[0] else { return }
+            mono.frameLength = AVAudioFrameCount(frames)
+            let src = raw.assumingMemoryBound(to: Float.self)
+            for i in 0..<frames {
+                var v: Float = 0
+                for c in 0..<ch { v += src[i * ch + c] }
+                dst[i] = v / Float(ch)
+            }
+            self.take(in: mono, conv: conv, outFmt: outFmt, take: t)
+        }
+        guard st == noErr, let id else { throw fail("麦克风打不开，换一个试试") }
+        direct = (dev, id)
+        guard AudioDeviceStart(dev, id) == noErr else { throw fail("麦克风打不开，换一个试试") }
+    }
+
+    /// 苹果的人声隔离（近场增强 + 远场旁人抑制 + 回声消除），只有这条路必须走 AVAudioEngine；外接麦不支持就按普通录音
+    private func openIsolated(micUID: String, take t: Int) throws {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         if !micUID.isEmpty, let dev = AudioDevices.inputs().first(where: { $0.uid == micUID }), let au = input.audioUnit {
@@ -102,51 +175,44 @@ final class Recorder {
             AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id,
                                  UInt32(MemoryLayout<AudioDeviceID>.size))
         }
-        // 开启苹果硬件级 Voice Processing IO（近场波束成形 + 远场旁人抑制 + 回声消除）；若外接麦不支持则静默回退
-        if voiceIsolation {
-            do {
-                try input.setVoiceProcessingEnabled(true)
-            } catch {
-                NSLog("[Recorder] 硬件人声隔离不可用，回退普通录音：%@", error.localizedDescription)
-            }
-        }
+        do { try input.setVoiceProcessingEnabled(true) } catch { return try openDirect(micUID: micUID, take: t) }
         let inFmt = input.outputFormat(forBus: 0)
-        guard inFmt.sampleRate > 0, inFmt.channelCount > 0 else {
-            throw NSError(domain: "ShuoXie", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到可用的麦克风"])
-        }
+        guard inFmt.sampleRate > 0, inFmt.channelCount > 0 else { throw fail("找不到可用的麦克风") }
         let outFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: true)!
-        guard let conv = AVAudioConverter(from: inFmt, to: outFmt) else {
-            throw NSError(domain: "ShuoXie", code: 2, userInfo: [NSLocalizedDescriptionKey: "麦克风格式不支持"])
-        }
-        input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [weak self] buf, _ in
-            guard let self else { return }
-            let cap = AVAudioFrameCount(Double(buf.frameLength) * self.sampleRate / inFmt.sampleRate) + 64
-            guard let out = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: cap) else { return }
-            var fed = false
-            var err: NSError?
-            conv.convert(to: out, error: &err) { _, status in
-                if fed { status.pointee = .noDataNow; return nil }
-                fed = true
-                status.pointee = .haveData
-                return buf
-            }
-            guard let ch = out.int16ChannelData, out.frameLength > 0 else { return }
-            let n = Int(out.frameLength)
-            let samples = UnsafeBufferPointer(start: ch[0], count: n)
-            var sum: Float = 0
-            for v in samples { let f = Float(v) / 32768; sum += f * f }
-            let rms = (sum / Float(n)).squareRoot()
-            self.lock.lock()
-            self.pcm.append(Data(buffer: samples))
-            self.lock.unlock()
-            DispatchQueue.main.async { self.onLevel?(rms) }
-        }
+        guard let conv = AVAudioConverter(from: inFmt, to: outFmt) else { throw fail("麦克风格式不支持") }
+        input.installTap(onBus: 0, bufferSize: 1024, format: inFmt) { [weak self] buf, _ in self?.take(in: buf, conv: conv, outFmt: outFmt, take: t) }
         engine.prepare()
         try engine.start()
         self.engine = engine
     }
 
-    private func stopEngine() {
+    private func take(in buf: AVAudioPCMBuffer, conv: AVAudioConverter, outFmt: AVAudioFormat, take t: Int) {
+        let cap = AVAudioFrameCount(Double(buf.frameLength) * sampleRate / buf.format.sampleRate) + 64
+        guard let out = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: cap) else { return }
+        var fed = false
+        var err: NSError?
+        conv.convert(to: out, error: &err) { _, status in
+            if fed { status.pointee = .noDataNow; return nil }
+            fed = true
+            status.pointee = .haveData
+            return buf
+        }
+        guard let ch = out.int16ChannelData, out.frameLength > 0 else { return }
+        let n = Int(out.frameLength)
+        let samples = UnsafeBufferPointer(start: ch[0], count: n)
+        var sum: Float = 0
+        for v in samples { let f = Float(v) / 32768; sum += f * f }
+        let rms = (sum / Float(n)).squareRoot()
+        lock.lock()
+        let mine = t == take
+        if mine { pcm.append(Data(buffer: samples)) }
+        lock.unlock()
+        if mine { DispatchQueue.main.async { self.onLevel?(rms) } }
+    }
+
+    /// 只在 control 队列里调用
+    private func closeMic() {
+        if let d = direct { AudioDeviceStop(d.dev, d.proc); AudioDeviceDestroyIOProcID(d.dev, d.proc); direct = nil }
         engine?.inputNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
@@ -154,8 +220,8 @@ final class Recorder {
 
     /// 结束录音，返回经过静音截头去尾 + 自动耳语增益（Whisper Mode AGC）的 WAV 数据、时长及是否有有效人声
     func stop() -> (wav: Data, duration: Double, hasSpeech: Bool) {
-        stopEngine()
-        lock.lock(); let data = pcm; pcm = Data(); lock.unlock()
+        lock.lock(); take += 1; let data = pcm; pcm = Data(); lock.unlock()
+        control.async { self.closeMic() }   // 关麦克风也不占主线程
         let dur = Double(data.count) / 2 / sampleRate
         let prepared = Recorder.prepareAudio(pcm: data, rate: Int(sampleRate), trimSilence: true)
         return (prepared.wav, dur, prepared.hasSpeech)
