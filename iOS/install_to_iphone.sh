@@ -4,12 +4,22 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 echo "🔍 正在查找已连接的真机 iPhone…"
-DEVICE_ID=$(xcrun devicectl list devices --columns identifier,hardwareProperties.reality,connectionProperties.tunnelState 2>/dev/null \
-  | awk '/physical/ && (/connected/ || /available/) {print $1; exit}' || true)
-if [[ -z "${DEVICE_ID}" ]]; then
-  DEVICE_ID=$(xcrun devicectl list devices 2>/dev/null \
-    | awk '/iPhone[0-9]+,[0-9]+/ && !/simulated/ && (/available/ || /connected/) {for(i=1;i<=NF;i++) if($i ~ /^[0-9A-Fa-f-]{20,}$/) {print $i; exit}}' || true)
-fi
+# 用 JSON 取设备，避免手机名里有空格时取错；多台时可以用 DEVICE_ID=xxx 指定
+DEVICES_JSON="$(mktemp -t notype-devices)"
+trap 'rm -f "${DEVICES_JSON}"' EXIT
+xcrun devicectl list devices -j "${DEVICES_JSON}" >/dev/null 2>&1 || true
+DEVICE_ID="${DEVICE_ID:-$(/usr/bin/python3 - "${DEVICES_JSON}" <<'PY' || true
+import json, sys
+devs = json.load(open(sys.argv[1]))["result"]["devices"]
+ok = [d for d in devs
+      if d["hardwareProperties"].get("reality") == "physical"
+      and d["hardwareProperties"].get("platform") == "iOS"
+      and d["connectionProperties"].get("pairingState") == "paired"
+      and d["connectionProperties"].get("tunnelState") != "unavailable"]
+ok.sort(key=lambda d: d["connectionProperties"].get("transportType") != "wired")
+if ok: print(ok[0]["hardwareProperties"]["udid"])
+PY
+)}"
 
 if [[ -z "${DEVICE_ID}" ]]; then
   echo "⚠️  未检测到已连接的物理 iPhone。"

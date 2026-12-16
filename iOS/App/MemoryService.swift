@@ -96,7 +96,9 @@ final class MemoryService: ObservableObject {
     private func analyzeAndExecute(utterance: String, settings s: IOSSettings) async {
         refreshPermissions()
         let events = fetchUpcomingEvents()
-        let reminders = await fetchIncompleteReminders()
+        let linked = await MainActor.run { Set(st.memoryActions.compactMap(\.reminderIdentifier)) }
+        // 已和日程绑在一起的提醒跟着日程走，不单独列给 AI，免得一件事处理两次
+        let reminders = await fetchIncompleteReminders().filter { !linked.contains($0.calendarItemIdentifier) }
 
         let df = DateFormatter()
         df.locale = Locale(identifier: "zh_CN")
@@ -199,8 +201,10 @@ final class MemoryService: ObservableObject {
             do {
                 try store.save(ev, span: .thisEvent, commit: true)
                 let when = Self.friendlyDate(parsed.date, isAllDay: isAllDay)
-                await record(MemoryAction(kind: .createdEvent, title: title, detail: when, sourceQuote: utterance, eventIdentifier: ev.eventIdentifier, startDate: ev.startDate, endDate: ev.endDate, isAllDay: isAllDay, location: loc))
-                return "已写入日历：\(when) \(title)"
+                _ = await ensureRemAuth()
+                let rid = LinkedReminder.create(in: store, title: title, start: parsed.date, allDay: isAllDay, notes: ev.notes ?? "")
+                await record(MemoryAction(kind: .createdEvent, title: title, detail: when, sourceQuote: utterance, eventIdentifier: ev.eventIdentifier, startDate: ev.startDate, endDate: ev.endDate, isAllDay: isAllDay, location: loc, reminderIdentifier: rid))
+                return (rid == nil ? "已写入日历：" : "已写入日历和提醒：") + "\(when) \(title)"
             } catch { return nil }
 
         case "cancel_event":
@@ -219,7 +223,9 @@ final class MemoryService: ObservableObject {
             let loc = ev.location ?? ""
             let when = Self.friendlyDate(start, isAllDay: allDay)
             do {
+                let rid = await linkedReminder(of: ev.eventIdentifier)
                 try store.remove(ev, span: .thisEvent, commit: true)
+                LinkedReminder.remove(in: store, id: rid)
                 await record(MemoryAction(kind: .cancelledEvent, title: title, detail: "原定 \(when)", sourceQuote: utterance, startDate: start, endDate: end, isAllDay: allDay, location: loc))
                 return "已取消日历行程：\(title)"
             } catch { return nil }
@@ -242,7 +248,9 @@ final class MemoryService: ObservableObject {
             do {
                 try store.save(ev, span: .thisEvent, commit: true)
                 let when = Self.friendlyDate(parsed.date, isAllDay: allDay)
-                await record(MemoryAction(kind: .updatedEvent, title: ev.title ?? ttitle, detail: "改至 \(when)", sourceQuote: utterance, eventIdentifier: ev.eventIdentifier, startDate: ev.startDate, endDate: ev.endDate, isAllDay: allDay))
+                let rid = await linkedReminder(of: ev.eventIdentifier)
+                LinkedReminder.move(in: store, id: rid, title: ev.title ?? ttitle, start: parsed.date, allDay: allDay)
+                await record(MemoryAction(kind: .updatedEvent, title: ev.title ?? ttitle, detail: "改至 \(when)", sourceQuote: utterance, eventIdentifier: ev.eventIdentifier, startDate: ev.startDate, endDate: ev.endDate, isAllDay: allDay, reminderIdentifier: rid))
                 return "已更新日程：\(ev.title ?? "") → \(when)"
             } catch { return nil }
 
@@ -293,6 +301,9 @@ final class MemoryService: ObservableObject {
     }
 
     @MainActor
+    private func linkedReminder(of eventID: String?) -> String? { LinkedReminder.id(forEvent: eventID, in: st.memoryActions) }
+
+    @MainActor
     private func record(_ action: MemoryAction) {
         st.memoryActions.insert(action, at: 0)
         if st.memoryActions.count > 100 { st.memoryActions = Array(st.memoryActions.prefix(100)) }
@@ -306,6 +317,7 @@ final class MemoryService: ObservableObject {
             if let id = action.eventIdentifier, let ev = store.event(withIdentifier: id) {
                 try? store.remove(ev, span: .thisEvent, commit: true)
             }
+            LinkedReminder.remove(in: store, id: action.reminderIdentifier)
             st.memoryActions[idx].undone = true
         case .cancelledEvent:
             if let start = action.startDate {
@@ -319,6 +331,7 @@ final class MemoryService: ObservableObject {
                 ev.notes = "从 noType 恢复"
                 try? store.save(ev, span: .thisEvent, commit: true)
                 st.memoryActions[idx].eventIdentifier = ev.eventIdentifier
+                st.memoryActions[idx].reminderIdentifier = LinkedReminder.create(in: store, title: action.title, start: start, allDay: action.isAllDay, notes: "从 noType 恢复")
             }
             st.memoryActions[idx].undone = true
         case .createdReminder:

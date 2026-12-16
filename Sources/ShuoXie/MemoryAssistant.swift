@@ -81,7 +81,7 @@ final class MemoryAssistant: ObservableObject {
     /// 后台分析用户刚刚说的话（在主线程粘贴文字之后异步触发，绝不拖慢出字速度）
     func analyzeInBackground(raw: String, polished: String, app: String) {
         let s = st.settings
-        guard s.autoMemorySchedule, !s.deepseekKey.isEmpty else { return }
+        guard s.autoMemorySchedule, !s.deepseekKey.isEmpty, s.onboardingDone else { return }  // 引导里试说的不写进日历
         let combined = polished.isEmpty ? raw : polished
         guard mightContainActionableMemory(combined) else { return }
 
@@ -114,7 +114,9 @@ final class MemoryAssistant: ObservableObject {
     private func analyzeAndExecute(utterance: String, app: String, settings s: Settings) async {
         refreshPermissions()
         let events = fetchUpcomingEvents()
-        let reminders = await fetchIncompleteReminders()
+        let linked = await MainActor.run { Set(st.memoryActions.compactMap(\.reminderIdentifier)) }
+        // 已和日程绑在一起的提醒跟着日程走，不单独列给 AI，免得一件事处理两次
+        let reminders = await fetchIncompleteReminders().filter { !linked.contains($0.calendarItemIdentifier) }
 
         let df = DateFormatter()
         df.locale = Locale(identifier: "zh_CN")
@@ -274,7 +276,9 @@ final class MemoryAssistant: ObservableObject {
             do {
                 try store.save(ev, span: .thisEvent, commit: true)
                 let whenText = Self.friendlyDate(parsed.date, isAllDay: isAllDay)
-                let record = MemoryAction(
+                _ = await ensureReminderAuth()
+                let rid = LinkedReminder.create(in: store, title: title, start: parsed.date, allDay: isAllDay, notes: ev.notes ?? "")
+                var record = MemoryAction(
                     kind: .createdEvent,
                     title: title,
                     detail: whenText + (location.isEmpty ? "" : " · \(location)"),
@@ -285,8 +289,9 @@ final class MemoryAssistant: ObservableObject {
                     isAllDay: isAllDay,
                     location: location
                 )
+                record.reminderIdentifier = rid
                 await recordAction(record)
-                return "已写入日历：\(whenText) \(title)"
+                return (rid == nil ? "已写入日历：" : "已写入日历和提醒：") + "\(whenText) \(title)"
             } catch {
                 NSLog("[MemoryAssistant] 保存日历失败：%@", error.localizedDescription)
                 return nil
@@ -309,7 +314,9 @@ final class MemoryAssistant: ObservableObject {
             let loc = ev.location ?? ""
             let whenText = Self.friendlyDate(start, isAllDay: allDay)
             do {
+                let rid = await linkedReminder(of: ev.eventIdentifier)
                 try store.remove(ev, span: .thisEvent, commit: true)
+                LinkedReminder.remove(in: store, id: rid)
                 let record = MemoryAction(
                     kind: .cancelledEvent,
                     title: title,
@@ -351,7 +358,9 @@ final class MemoryAssistant: ObservableObject {
             do {
                 try store.save(ev, span: .thisEvent, commit: true)
                 let whenText = Self.friendlyDate(parsed.date, isAllDay: isAllDay)
-                let record = MemoryAction(
+                let rid = await linkedReminder(of: ev.eventIdentifier)
+                LinkedReminder.move(in: store, id: rid, title: ev.title ?? targetTitle, start: parsed.date, allDay: isAllDay)
+                var record = MemoryAction(
                     kind: .updatedEvent,
                     title: ev.title ?? targetTitle,
                     detail: "改至 \(whenText)",
@@ -362,6 +371,7 @@ final class MemoryAssistant: ObservableObject {
                     isAllDay: isAllDay,
                     location: ev.location ?? ""
                 )
+                record.reminderIdentifier = rid
                 await recordAction(record)
                 return "已更新日程：\(ev.title ?? "") → \(whenText)"
             } catch {
@@ -444,6 +454,9 @@ final class MemoryAssistant: ObservableObject {
     }
 
     @MainActor
+    private func linkedReminder(of eventID: String?) -> String? { LinkedReminder.id(forEvent: eventID, in: st.memoryActions) }
+
+    @MainActor
     private func recordAction(_ action: MemoryAction) {
         st.memoryActions.insert(action, at: 0)
         if st.memoryActions.count > 100 {
@@ -460,6 +473,7 @@ final class MemoryAssistant: ObservableObject {
             if let id = action.eventIdentifier, let ev = store.event(withIdentifier: id) {
                 try? store.remove(ev, span: .thisEvent, commit: true)
             }
+            LinkedReminder.remove(in: store, id: action.reminderIdentifier)
             st.memoryActions[idx].undone = true
         case .cancelledEvent:
             if let start = action.startDate {
@@ -473,6 +487,7 @@ final class MemoryAssistant: ObservableObject {
                 ev.notes = "从 noType 恢复"
                 try? store.save(ev, span: .thisEvent, commit: true)
                 st.memoryActions[idx].eventIdentifier = ev.eventIdentifier
+                st.memoryActions[idx].reminderIdentifier = LinkedReminder.create(in: store, title: action.title, start: start, allDay: action.isAllDay, notes: "从 noType 恢复")
             }
             st.memoryActions[idx].undone = true
         case .createdReminder:

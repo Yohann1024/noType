@@ -26,7 +26,7 @@ private enum Pane: String, CaseIterable, Identifiable {
 
 // MARK: - 极简视觉组件（Typeless 风格）
 
-private struct BrandLogoView: View {
+struct BrandLogoView: View {
     var size: CGFloat = 24
     private static let cachedImage: NSImage? = {
         if let url = Bundle.main.url(forResource: "logo", withExtension: "png"),
@@ -59,7 +59,7 @@ private struct BrandLogoView: View {
     }
 }
 
-private struct SoftCard<Content: View>: View {
+struct SoftCard<Content: View>: View {
     var padding: CGFloat = 16
     @ViewBuilder var content: () -> Content
 
@@ -105,12 +105,18 @@ struct MainView: View {
     @State private var pane: Pane = .home
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Divider().opacity(0.6)
-            detailPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor))
+        Group {
+            if st.settings.onboardingDone {
+                HStack(spacing: 0) {
+                    sidebar
+                    Divider().opacity(0.6)
+                    detailPane
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                }
+            } else {
+                OnboardingView()
+            }
         }
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: 820, minHeight: 540)
@@ -271,6 +277,8 @@ private struct HomeView: View {
                     metricCard(value: "\(savedMinutes) 分钟", label: "估算节省时间")
                 }
 
+                growthCard
+
                 // 极简快捷键条
                 SoftCard(padding: 14) {
                     HStack(spacing: 20) {
@@ -417,6 +425,39 @@ private struct HomeView: View {
             micOK = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
             fnOK = !Permissions.isSystemFnConflict
             memory.refreshPermissions()
+        }
+    }
+
+    /// 越用越懂你：学会了多少词、多少习惯，最近学了什么
+    private var growthCard: some View {
+        let learned = st.dictionary.filter(\.autoLearned).sorted { $0.createdAt > $1.createdAt }
+        let habits = st.styleProfile.globalRules.count + st.styleProfile.appStyles.reduce(0) { $0 + $1.learnedRules.count }
+        return SoftCard(padding: 16) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles").foregroundStyle(LinearGradient(colors: [.blue, .purple], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Text("越用越懂你").font(.system(size: 14, weight: .semibold))
+                    Spacer()
+                    Text([
+                        "学会 \(learned.count) 个词",
+                        st.settings.occupationTerms.isEmpty ? "" : "\(st.settings.occupation)用词 \(st.settings.occupationTerms.count) 个",
+                        habits == 0 ? "" : "摸清 \(habits) 个习惯",
+                    ].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                if learned.isEmpty {
+                    Text("出字后直接在原处改掉错字，下次它就会写对。").font(.system(size: 12.5)).foregroundStyle(.secondary)
+                } else {
+                    WrapLayout(spacing: 6) {
+                        ForEach(learned.prefix(8)) { w in
+                            HStack(spacing: 5) {
+                                if !w.note.isEmpty { Text(w.note).strikethrough().foregroundStyle(.tertiary) }
+                                Text(w.word).fontWeight(.medium)
+                            }
+                            .font(.system(size: 12.5)).padding(.horizontal, 10).padding(.vertical, 5).background(Capsule().fill(Color.primary.opacity(0.06)))
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -780,6 +821,7 @@ private struct DictionaryView: View {
                     Spacer()
                     if tab == .words {
                         Button("导入 CSV", action: importCSV)
+                        Button("复制全部") { TextIO.copy(st.dictionary.map(\.word).joined(separator: "\n")) }.help("复制后可以在 iPhone 版的词典里一次粘贴进去")
                             .controlSize(.regular)
                     }
                     Button {
@@ -1289,6 +1331,9 @@ private struct SettingsView: View {
                 ForEach(targets, id: \.self) { Text($0).tag($0) }
             }
         }
+        Section("你的职业（可不填，用来听准专业词）") {
+            OccupationEditor()
+        }
         Section("智能整理与记忆") {
             Toggle("自动整理文字（去口头语、改口、防旁人无关插话）", isOn: $st.settings.polish)
             Toggle("自动智能排版（多要点自动分点列表与分段）", isOn: $st.settings.autoFormat)
@@ -1298,6 +1343,7 @@ private struct SettingsView: View {
             Toggle("自动写入或取消系统日历与提醒事项", isOn: $st.settings.autoMemorySchedule)
         }
         Section("应用") {
+            Button("重新看一遍引导") { st.settings.onboardingStep = 0; st.settings.onboardingDone = false }
             Toggle("开机自动启动", isOn: $st.settings.launchAtLogin)
             Toggle("在程序坞显示图标", isOn: $st.settings.showInDock)
             Picker("历史保留", selection: $st.settings.historyRetention) {

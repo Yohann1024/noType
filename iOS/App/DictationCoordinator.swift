@@ -21,7 +21,9 @@ final class DictationCoordinator: ObservableObject {
     private var st: AppStore { AppStore.shared }
     private var darwinObservers: [DarwinObserver] = []
     private var triggeredFromKeyboard = false
+    private var selectedText = ""        // 键盘里选中的文字，有值就是「说话修改」
     private var toastTask: Task<Void, Never>?
+    private var processTask: Task<Void, Never>?
 
     private init() {
         speech.onLevel = { [weak self] lv in
@@ -64,6 +66,9 @@ final class DictationCoordinator: ObservableObject {
             SharedBridge.observeDarwin(SharedBridge.cmdCancelRecording) { [weak self] in
                 self?.cancel()
             },
+            SharedBridge.observeDarwin(SharedBridge.cmdCorrection) {
+                Task { await IOSLearningEngine.shared.consumeKeyboardCorrection() }
+            },
         ]
     }
 
@@ -86,7 +91,7 @@ final class DictationCoordinator: ObservableObject {
             do {
                 try speech.armBackgroundSession()
                 isKeyboardArmed = true
-                if !silent { showToast("键盘语音会话已就绪，切回微信等应用即可免跳转直接说") }
+                if !silent { showToast("可以了，切回刚才的应用直接说") }
             } catch {
                 if !silent { showToast("激活后台语音失败：\(error.localizedDescription)") }
             }
@@ -98,10 +103,17 @@ final class DictationCoordinator: ObservableObject {
         isKeyboardArmed = false
     }
 
-    func start(mode m: InputMode? = nil, fromKeyboard: Bool = false) {
+    /// useBridge：这次录音由键盘发起（含键盘跳转到主应用的情况），目标语言和选中文字从共享状态里取
+    func start(mode m: InputMode? = nil, fromKeyboard: Bool = false, useBridge: Bool = false) {
         guard phase == .idle else { return }
         if let m { mode = m }
         triggeredFromKeyboard = fromKeyboard
+        selectedText = ""
+        if fromKeyboard || useBridge {
+            let b = SharedBridge.readState()
+            if mode == .translate, !b.target.isEmpty { st.settings.translateTarget = b.target }
+            if mode == .ask { selectedText = b.selection }
+        }
 
         Task {
             if !SpeechEngine.micAuthorized || (st.settings.asrBackend == .appleOnDevice && !SpeechEngine.speechAuthorized) {
@@ -126,9 +138,11 @@ final class DictationCoordinator: ObservableObject {
             do {
                 try speech.startRecording(
                     language: st.settings.language,
-                    useAppleASR: st.settings.asrBackend == .appleOnDevice
+                    useAppleASR: st.settings.asrBackend == .appleOnDevice,
+                    hints: hintWords
                 )
                 phase = .recording
+                DeepSeekClient.prewarm(settings: st.settings)
                 SharedBridge.updateState {
                     $0.phase = .recording
                     $0.mode = self.mode.rawValue
@@ -154,7 +168,7 @@ final class DictationCoordinator: ObservableObject {
         let currentMode = mode
         let fromKB = triggeredFromKeyboard
 
-        Task {
+        processTask = Task {
             let (appleRaw, wav, dur) = await speech.stopRecording()
             guard dur >= 0.35 else {
                 phase = .idle
@@ -179,6 +193,7 @@ final class DictationCoordinator: ObservableObject {
                 }
 
                 let finalResult = try await produce(raw: raw, mode: currentMode, settings: s)
+                if Task.isCancelled { return }
                 phase = .idle
                 liveText = ""
                 if finalResult.cancelled {
@@ -191,6 +206,7 @@ final class DictationCoordinator: ObservableObject {
                     return
                 }
                 lastOutput = finalResult.text
+                let item = HistoryItem(mode: currentMode, raw: raw, text: finalResult.text, duration: dur)
 
                 if finalResult.isAnswerCard && !fromKB {
                     askAnswer = finalResult.text
@@ -200,7 +216,7 @@ final class DictationCoordinator: ObservableObject {
                         $0.phase = .done
                         $0.liveText = ""
                         $0.pendingInsertText = finalResult.text
-                        $0.pendingInsertId = UUID().uuidString
+                        $0.pendingInsertId = item.id.uuidString
                         $0.statusMessage = "已上屏"
                     }
                     if !fromKB {
@@ -208,13 +224,14 @@ final class DictationCoordinator: ObservableObject {
                     }
                 }
 
-                let item = HistoryItem(mode: currentMode, raw: raw, text: finalResult.text, duration: dur)
                 st.addHistory(item)
 
-                if currentMode == .dictate {
+                // 引导里试说的那句不当真，别写进日历
+                if currentMode == .dictate, st.settings.onboardingDone {
                     MemoryService.shared.analyzeInBackground(utterance: finalResult.text)
                 }
             } catch {
+                if Task.isCancelled { return }
                 phase = .idle
                 showToast(error.localizedDescription)
                 updateBridgeError(error.localizedDescription)
@@ -223,9 +240,10 @@ final class DictationCoordinator: ObservableObject {
     }
 
     func cancel() {
-        guard phase == .recording else { return }
+        guard phase != .idle else { return }
         Feedback.cancel()
-        speech.cancelRecording()
+        if phase == .recording { speech.cancelRecording() }
+        processTask?.cancel()
         phase = .idle
         liveText = ""
         SharedBridge.updateState {
@@ -240,6 +258,13 @@ final class DictationCoordinator: ObservableObject {
             $0.phase = .error
             $0.statusMessage = msg
         }
+    }
+
+    /// 苹果识别最多吃 100 个提示词：先放学到的词，再放行业词，其余名额给别的词
+    private var hintWords: [String] {
+        let learned = st.dictionary.filter { $0.autoLearned || !$0.note.isEmpty }.map(\.word)
+        let rest = st.dictionary.filter { !$0.autoLearned && $0.note.isEmpty }.map(\.word)
+        return Array(learned.prefix(40)) + Array(st.settings.occupationTerms.prefix(25)) + rest
     }
 
     private func safeClipboardContext() -> String {
@@ -259,12 +284,15 @@ final class DictationCoordinator: ObservableObject {
             if let expanded = SnippetMatcher.exactMatch(raw: raw, snippets: st.snippets) {
                 return (expanded, false, false)
             }
+            if s.polish, let quick = VoiceCommand.quickText(raw, words: st.dictionary) { return (quick, false, false) }
             guard s.polish, !s.deepseekKey.isEmpty else {
                 return (SnippetMatcher.inlineExpand(raw, snippets: st.snippets), false, false)
             }
             let polished = (try? await DeepSeekClient.chat(
                 system: Prompts.dictate(
-                    words: st.dictionary,
+                    words: SoundMatch.relevant(st.dictionary, to: raw),
+                    occupation: s.occupation,
+                    terms: s.occupationTerms,
                     snippets: st.snippets,
                     facts: st.personalFacts,
                     style: st.styleProfile,
@@ -285,12 +313,21 @@ final class DictationCoordinator: ObservableObject {
 
         case .translate:
             let translated = try await DeepSeekClient.chat(
-                system: Prompts.translate(target: s.translateTarget, words: st.dictionary),
+                system: Prompts.translate(target: s.translateTarget, words: SoundMatch.relevant(st.dictionary, to: raw), occupation: s.occupation, terms: s.occupationTerms),
                 user: "<transcript>\n\(raw)\n</transcript>",
                 fast: true,
                 settings: s
             )
             return (translated, false, false)
+
+        case .ask where !selectedText.isEmpty:
+            let edited = try await DeepSeekClient.chat(
+                system: Prompts.edit(words: SoundMatch.relevant(st.dictionary, to: raw), occupation: s.occupation, terms: s.occupationTerms),
+                user: "<selection>\n\(selectedText)\n</selection>\n<voice>\n\(raw)\n</voice>",
+                fast: true,
+                settings: s
+            )
+            return (edited, false, false)
 
         case .ask:
             let clip = safeClipboardContext()

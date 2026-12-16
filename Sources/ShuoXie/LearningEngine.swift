@@ -117,7 +117,7 @@ final class LearningEngine: ObservableObject {
     @Published var lastStatusMessage: String = ""
 
     /// 当后台自动学到词典词条时，回调给 Controller 弹底部轻量提示
-    var onLearnToast: ((String) -> Void)?
+    var onLearned: ((LearnedNotice) -> Void)?
 
     private var st: AppState { AppState.shared }
 
@@ -185,7 +185,9 @@ final class LearningEngine: ObservableObject {
                 toast = wordNames.count > 3 ? "已自动加入词典：\(summary) 等 \(wordNames.count) 个词" : "已自动加入词典：\(summary)"
             }
             lastStatusMessage = toast
-            onLearnToast?(toast)
+            if let first = newlyAdded.first {
+                onLearned?(LearnedNotice(word: first.word, wrong: first.note, more: newlyAdded.count - 1, total: st.dictionary.count))
+            }
         }
 
         // 4. 仅当这次修改确实包含文风/表达/标点变化（而非纯专有名词纠错）时，才记入文风学习样本
@@ -194,7 +196,7 @@ final class LearningEngine: ObservableObject {
             let sample = StyleSample(app: app, before: beforeTrim, after: afterTrim, signal: styleSignal)
             st.recordStyleSample(sample)
             if !styleSignal.isEmpty, newlyAdded.isEmpty, fromMonitor {
-                onLearnToast?("已记录你的文风偏好")
+                onLearned?(LearnedNotice(habit: styleSignal))
             }
             // 至少累计 3 条真实文风修改样本后再自动提炼，避免单条样本过拟合
             if !s.deepseekKey.isEmpty && st.styleProfile.samples.count >= 3 && st.styleProfile.samplesSinceLastAnalysis >= 3 {

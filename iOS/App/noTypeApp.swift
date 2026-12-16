@@ -22,8 +22,9 @@ struct noTypeApp: App {
                     if newPhase == .active {
                         store.reloadFromDisk()
                         memory.refreshPermissions()
+                        Task { await learning.consumeKeyboardCorrection() }
                         // 只要麦克风已授权，打开 noType 自动静默保活后台音频会话，切去微信即可免跳转直录
-                        if SpeechEngine.micAuthorized && !coordinator.isKeyboardArmed {
+                        if store.settings.onboardingDone && SpeechEngine.micAuthorized && !coordinator.isKeyboardArmed {
                             coordinator.armForKeyboard(silent: true)
                         }
                     }
@@ -44,9 +45,10 @@ struct noTypeApp: App {
             coordinator.armForKeyboard()
         case "record", "dictate":
             if !coordinator.isKeyboardArmed {
-                coordinator.armForKeyboard()
+                coordinator.armForKeyboard(silent: true)
             }
-            coordinator.start(mode: mode ?? .dictate, fromKeyboard: false)
+            coordinator.showToast("已经在录了。点左上角回到刚才的应用，接着说就行", duration: 6)
+            coordinator.start(mode: mode ?? .dictate, fromKeyboard: false, useBridge: true)
         case "translate":
             coordinator.start(mode: .translate, fromKeyboard: false)
         case "ask":

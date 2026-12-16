@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 final class OverlayModel: ObservableObject {
-    enum State: Equatable { case hidden, recording, processing, message(String, isError: Bool) }
+    enum State: Equatable { case hidden, recording, processing, message(String, isError: Bool), learned(LearnedNotice) }
     @Published var state = State.hidden
     @Published var mode = Mode.dictate
     @Published var handsFree = false
@@ -11,6 +11,7 @@ final class OverlayModel: ObservableObject {
     @Published var levels = [CGFloat](repeating: 0.08, count: 14)
     var onCancel: (() -> Void)?
     var onConfirm: (() -> Void)?
+    var onUndoLearned: ((LearnedNotice) -> Void)?
 
     func push(level: Float) {
         // 对低音量耳语（Whisper Mode）做非线性对数增益，让轻声说话也有流畅灵动的波形反馈
@@ -41,9 +42,13 @@ private struct PillView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
+            if case .learned(let n) = m.state {
+                LearnedCard(notice: n, onUndo: n.habit.isEmpty ? { m.onUndoLearned?(n) } : nil)
+                    .transition(.opacity)
+            } else {
             HStack(spacing: 10) {
                 switch m.state {
-                case .hidden:
+                case .hidden, .learned:
                     EmptyView()
                 case .recording:
                     if m.handsFree {
@@ -84,6 +89,7 @@ private struct PillView: View {
             .background(Capsule().fill(Color.black.opacity(0.88)))
             .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
             .fixedSize()
+            }
         }
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

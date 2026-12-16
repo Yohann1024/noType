@@ -276,7 +276,7 @@ final class SpeechEngine: NSObject, ObservableObject {
         publishArmedState(false)
     }
 
-    func startRecording(language: String, useAppleASR: Bool) throws {
+    func startRecording(language: String, useAppleASR: Bool, hints: [String] = []) throws {
         stopRecognitionOnly()
 
         // 核心优化：如果常驻引擎已在运行，直接复用现有输入流（0 延迟、不触发 iOS 后台 avfaudio 2003329396）
@@ -307,6 +307,7 @@ final class SpeechEngine: NSObject, ObservableObject {
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
             req.addsPunctuation = true
+            req.contextualStrings = Array(hints.prefix(100))
             if recognizer.supportsOnDeviceRecognition {
                 req.requiresOnDeviceRecognition = true
             }

@@ -55,18 +55,39 @@ final class Controller {
             }
             if self.recorder.duration > self.maxSeconds { self.finish() }
         }
-        LearningEngine.shared.onLearnToast = { [weak self] msg in
-            DispatchQueue.main.async {
-                guard let self, self.state == .idle else { return }
-                self.overlay.show(.message(msg, isError: false), autoHide: 3.2)
-            }
+        LearningEngine.shared.onLearned = { [weak self] n in
+            DispatchQueue.main.async { self?.notify(.learned(n), seconds: 4.2) }
         }
         MemoryAssistant.shared.onActionToast = { [weak self] msg in
-            DispatchQueue.main.async {
-                guard let self, self.state == .idle else { return }
-                self.overlay.show(.message(msg, isError: false), autoHide: 3.6)
-            }
+            DispatchQueue.main.async { self?.notify(.message(msg, isError: false), seconds: 3.6) }
         }
+        overlay.model.onUndoLearned = { [weak self] n in
+            // 只撤掉刚学到的这个词；很早就在词典里的词不动
+            AppState.shared.dictionary.removeAll { $0.word == n.word && $0.autoLearned && Date().timeIntervalSince($0.createdAt) < 120 }
+            self?.overlay.show(.message("好，不记这个词", isError: false), autoHide: 1.4)
+        }
+    }
+
+    // MARK: 提醒排队
+
+    /// 学到新词、写入日程这类提醒不打断说话：正在录音或处理时先排队，空下来再依次弹出，不会丢
+    private var notices: [(state: OverlayModel.State, seconds: Double)] = []
+
+    private func notify(_ s: OverlayModel.State, seconds: Double) {
+        notices.append((s, seconds))
+        if notices.count > 4 { notices.removeFirst() }
+        showNextNotice()
+    }
+
+    private func showNextNotice() {
+        guard !notices.isEmpty else { return }
+        guard state == .idle, overlay.model.state == .hidden else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.showNextNotice() }
+            return
+        }
+        let n = notices.removeFirst()
+        overlay.show(n.state, autoHide: n.seconds)
+        showNextNotice()
     }
 
     private func handle(_ a: HotkeyManager.Action) {
@@ -122,6 +143,7 @@ final class Controller {
             return
         }
         state = .recording
+        DeepSeek.prewarm(settings: st.settings)  // 趁说话时先连好，松手后更快出字
         if st.settings.muteBackground {
             // 等 0.42s 机械变形音完整播放完毕再静音背景声音（可被 finish/cancel 精准取消）
             let mw = DispatchWorkItem { [weak self] in
@@ -430,7 +452,7 @@ final class Controller {
             overlay.show(.message(msg, isError: true), autoHide: 4)
         }
         do {
-            let raw = try await ASR.transcribe(wav: wav, fileURL: fileURL, settings: s)
+            var raw = try await ASR.transcribe(wav: wav, fileURL: fileURL, settings: s)
             if Task.isCancelled { return }
             guard !raw.isEmpty else {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -440,6 +462,19 @@ final class Controller {
                     fail("没听清，再说一次")
                 }
                 return
+            }
+            // 句尾单独说「按回车」：打完字顺手按一下回车
+            var pressReturn = false
+            if mode == .dictate, let body = VoiceCommand.trailingReturn(raw) {
+                pressReturn = true
+                raw = body
+                if raw.isEmpty {
+                    state = .idle
+                    overlay.show(.hidden)
+                    try? FileManager.default.removeItem(at: fileURL)
+                    TextIO.pressReturn()
+                    return
+                }
             }
             let selText = await selection?.value ?? ""
             let clipText = (mode == .ask && selText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -480,7 +515,9 @@ final class Controller {
                         self.overlay.show(.message(notice, isError: false), autoHide: 3)
                     }
                 }
-                if mode == .dictate || mode == .ask {
+                if pressReturn {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { TextIO.pressReturn() }
+                } else if mode == .dictate || mode == .ask {
                     CorrectionMonitor.shared.trackInsertion(
                         historyId: historyItem.id,
                         app: app,
@@ -539,6 +576,9 @@ final class Controller {
             if let expanded = SnippetMatcher.exactMatch(raw: raw, snippets: snippets) {
                 return Output(kind: .insert, text: expanded)
             }
+            if s.polish, let quick = VoiceCommand.quickText(raw, words: words) {
+                return Output(kind: .insert, text: quick)
+            }
             guard s.polish, !s.deepseekKey.isEmpty else {
                 let fallback = SnippetMatcher.inlineExpand(raw, snippets: snippets)
                 return Output(kind: .insert, text: fallback, warning: s.polish ? "没填 DeepSeek key，输出的是未整理的原文" : nil)
@@ -548,7 +588,9 @@ final class Controller {
                     system: Prompts.dictate(
                         app: app,
                         context: context,
-                        words: words,
+                        words: SoundMatch.relevant(words, to: raw),
+                        occupation: s.occupation,
+                        terms: s.occupationTerms,
                         snippets: snippets,
                         facts: facts,
                         style: style,
@@ -572,7 +614,7 @@ final class Controller {
             }
         case .translate:
             let t = try await DeepSeek.chat(
-                system: Prompts.translate(target: s.translateTarget, words: words),
+                system: Prompts.translate(target: s.translateTarget, words: SoundMatch.relevant(words, to: raw), occupation: s.occupation, terms: s.occupationTerms),
                 user: "<transcript>\n\(raw)\n</transcript>",
                 fast: true,
                 settings: s

@@ -41,8 +41,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Sounds.preload()
         LocalASR.shared.preloadIfNeeded()
 
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        if !Permissions.accessibility { Permissions.promptAccessibility() }
+        if st.settings.onboardingDone {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            if !Permissions.accessibility { Permissions.promptAccessibility() }
+        }
         // 辅助功能权限给了之后才能装上键盘监听，没给就一直等
         if !controller.hotkeys.start() {
             tapTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in

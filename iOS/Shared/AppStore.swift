@@ -23,6 +23,8 @@ final class AppStore: ObservableObject {
         styleProfile = Self.load("style_profile.json", dir) ?? StyleProfile()
         memoryActions = Self.load("memory_actions.json", dir) ?? []
         personalFacts = Self.load("personal_facts.json", dir) ?? []
+        // 升级上来的老用户不再走引导
+        if !settings.onboardingDone, settings.onboardingStep == 0, !history.isEmpty || !settings.deepseekKey.isEmpty { settings.onboardingDone = true }
     }
 
     /// 键盘扩展切前台时从磁盘刷新最新历史和配置

@@ -134,6 +134,12 @@ struct Settings: Codable, Equatable {
     var launchAtLogin = false
     var showInDock = true
     var historyRetention: Double = -1  // 秒；-1 永久，0 不保存
+    // 职业与专业词（引导里可选填写，帮助识别行业术语）
+    var occupation = ""
+    var occupationTerms: [String] = []
+    var occupationTermsFor = ""        // 词表对应的职业，和 occupation 不同说明要重新生成
+    var onboardingDone = false
+    var onboardingStep = 0             // 中途退出后从这一步继续
 
     init() {}
     // 容错解码：新增字段时旧配置不会丢
@@ -172,6 +178,11 @@ struct Settings: Codable, Equatable {
         launchAtLogin = (try? c.decode(Bool.self, forKey: .launchAtLogin)) ?? d.launchAtLogin
         showInDock = (try? c.decode(Bool.self, forKey: .showInDock)) ?? d.showInDock
         historyRetention = (try? c.decode(Double.self, forKey: .historyRetention)) ?? d.historyRetention
+        occupation = (try? c.decode(String.self, forKey: .occupation)) ?? d.occupation
+        occupationTerms = (try? c.decode([String].self, forKey: .occupationTerms)) ?? d.occupationTerms
+        occupationTermsFor = (try? c.decode(String.self, forKey: .occupationTermsFor)) ?? d.occupationTermsFor
+        onboardingDone = (try? c.decode(Bool.self, forKey: .onboardingDone)) ?? d.onboardingDone
+        onboardingStep = (try? c.decode(Int.self, forKey: .onboardingStep)) ?? d.onboardingStep
     }
 }
 
@@ -348,6 +359,7 @@ struct MemoryAction: Codable, Identifiable, Equatable {
     var isAllDay: Bool = false
     var location: String = ""
     var undone: Bool = false
+    var reminderIdentifier: String? = nil   // 同时写进「提醒事项」的那一条
 }
 
 /// 长期个人记忆（「用的时间越长越了解我」：偏好、习惯、重要计划与人物背景）
@@ -395,6 +407,8 @@ final class AppState: ObservableObject {
         memoryActions = AppState.load("memory_actions.json", dir) ?? []
         personalFacts = AppState.load("personal_facts.json", dir) ?? []
         hasVoiceprint = FileManager.default.fileExists(atPath: voiceprintURL.path)
+        // 升级上来的老用户不再走引导
+        if !settings.onboardingDone, settings.onboardingStep == 0, !history.isEmpty || !settings.deepseekKey.isEmpty { settings.onboardingDone = true }
         pruneHistory()
     }
 

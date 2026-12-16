@@ -26,6 +26,16 @@ enum TextIO {
     static let syntheticEventTag: Int64 = 0x53585041  // "SXPA"
     static var frontAppName: String { NSWorkspace.shared.frontmostApplication?.localizedName ?? "" }
 
+    static func pressReturn() {
+        let src = CGEventSource(stateID: .combinedSessionState)
+        for down in [true, false] {
+            guard let ev = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: down) else { continue }
+            ev.flags = []
+            ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
     /// 完整 4 步组合键（按下修饰键 → 按下主键 → 松开主键 → 松开修饰键），兼容微信 4.x (Qt)、Electron、AppKit 等所有框架
     private static func postCmdKey(_ code: CGKeyCode, completion: (() -> Void)? = nil) {
         let src = CGEventSource(stateID: .combinedSessionState)

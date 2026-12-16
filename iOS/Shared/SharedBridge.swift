@@ -3,11 +3,14 @@ import Foundation
 /// 主应用 `noType` 与键盘扩展 `noTypeKeyboard` 之间的共享存储与 Darwin 跨进程通信桥。
 enum SharedBridge {
     static let appGroupID = "group.com.clay.notype"
+    static let fullAccessKey = "notype.kb.fullAccess"
 
     // Darwin 跨进程通知名
     static let cmdStartRecording = "com.clay.notype.cmd.start"
     static let cmdStopRecording = "com.clay.notype.cmd.stop"
     static let cmdCancelRecording = "com.clay.notype.cmd.cancel"
+    static let cmdCorrection = "com.clay.notype.cmd.correction"
+    static let eventLearned = "com.clay.notype.event.learned"
     static let eventStateChanged = "com.clay.notype.event.state"
 
     struct BridgeState: Codable, Equatable {
@@ -22,10 +25,26 @@ enum SharedBridge {
         var statusMessage: String = ""        // 状态或提示（如「已写入日历…」「已自动加入词典…」）
         var level: Float = 0.08
         var updatedAt: TimeInterval = 0
+        var target: String = ""               // 翻译目标语言（键盘长按麦克风选择）
+        var selection: String = ""            // 键盘里选中的文字（说话修改）
 
         var isBackgroundAlive: Bool {
             sessionArmed && (Date().timeIntervalSince1970 - armedHeartbeat) < 12.0
         }
+    }
+
+    /// 键盘发现用户改了刚上屏的字，交给主应用去学
+    struct Correction: Codable { var historyId: UUID; var before: String; var after: String }
+
+    static func put<T: Encodable>(_ v: T, _ name: String) {
+        if let d = try? JSONEncoder().encode(v) { try? d.write(to: dataDir.appendingPathComponent(name), options: .atomic) }
+    }
+    /// 取出并删除
+    static func take<T: Decodable>(_ type: T.Type, _ name: String) -> T? {
+        let u = dataDir.appendingPathComponent(name)
+        guard let d = try? Data(contentsOf: u) else { return nil }
+        try? FileManager.default.removeItem(at: u)
+        return try? JSONDecoder().decode(type, from: d)
     }
 
     static var containerURL: URL {

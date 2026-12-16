@@ -73,6 +73,13 @@ struct IOSSettings: Codable, Equatable {
     var autoMemorySchedule: Bool = true
     var sounds: Bool = true
     var haptics: Bool = true
+    var translateTargets: [String] = ["英语"]   // 键盘长按麦克风可选，最多 3 个
+    // 职业与专业词（引导里可选填写，帮助识别行业术语）
+    var occupation = ""
+    var occupationTerms: [String] = []
+    var occupationTermsFor = ""        // 词表对应的职业，和 occupation 不同说明要重新生成
+    var onboardingDone = false
+    var onboardingStep = 0             // 中途退出后从这一步继续
 
     init() {}
     init(from decoder: Decoder) throws {
@@ -94,6 +101,12 @@ struct IOSSettings: Codable, Equatable {
         autoMemorySchedule = (try? c.decode(Bool.self, forKey: .autoMemorySchedule)) ?? d.autoMemorySchedule
         sounds = (try? c.decode(Bool.self, forKey: .sounds)) ?? d.sounds
         haptics = (try? c.decode(Bool.self, forKey: .haptics)) ?? d.haptics
+        translateTargets = (try? c.decode([String].self, forKey: .translateTargets)) ?? [translateTarget]
+        occupation = (try? c.decode(String.self, forKey: .occupation)) ?? d.occupation
+        occupationTerms = (try? c.decode([String].self, forKey: .occupationTerms)) ?? d.occupationTerms
+        occupationTermsFor = (try? c.decode(String.self, forKey: .occupationTermsFor)) ?? d.occupationTermsFor
+        onboardingDone = (try? c.decode(Bool.self, forKey: .onboardingDone)) ?? d.onboardingDone
+        onboardingStep = (try? c.decode(Int.self, forKey: .onboardingStep)) ?? d.onboardingStep
     }
 }
 
@@ -175,6 +188,7 @@ struct MemoryAction: Codable, Identifiable, Equatable {
     var isAllDay: Bool = false
     var location: String = ""
     var undone: Bool = false
+    var reminderIdentifier: String? = nil   // 同时写进「提醒事项」的那一条
 }
 
 struct PersonalFact: Codable, Identifiable, Equatable {
