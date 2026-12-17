@@ -1334,12 +1334,13 @@ private struct SettingsView: View {
         }
         Section("你的职业（可不填，用来听准专业词）") {
             OccupationEditor()
+            if HabitStore.shared.canImport { TypelessImportRow() }
         }
         Section("智能整理与记忆") {
-            Toggle("自动整理文字（去口头语、改口、防旁人无关插话）", isOn: $st.settings.polish)
+            Toggle("自动整理文字（去口头语、落实改口、修正错词）", isOn: $st.settings.polish)
             Toggle("自动智能排版（多要点自动分点列表与分段）", isOn: $st.settings.autoFormat)
                 .disabled(!st.settings.polish)
-            Toggle("屏幕上下文感知（结合窗口标题与光标前后文纠错）", isOn: $st.settings.useContextAwareness)
+            Toggle("参考屏幕上的内容纠错（整窗文字只在本机比对；窗口标题和光标前后的文字会发给 DeepSeek）", isOn: $st.settings.useContextAwareness)
             Toggle("纠正后自动加入词典", isOn: $st.settings.autoLearnDict)
             Toggle("自动写入或取消系统日历与提醒事项", isOn: $st.settings.autoMemorySchedule)
         }
@@ -1591,6 +1592,24 @@ private struct ShortcutRow: View {
                 }
             }
             .help(hotkeys.running ? "点击后按下新的快捷键" : "先开启辅助功能权限")
+        }
+    }
+}
+
+/// 从 Typeless 的本机历史里学常用词，用户点了才读
+private struct TypelessImportRow: View {
+    @State private var note = HabitStore.shared.hasImported ? "已经学过，可以再学一次更新。" : "用过 Typeless 的话，可以让 noType 先学会你常说的词。只在本机数词，不上传，也不改动它的文件。"
+    @State private var busy = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button(busy ? "正在学…" : "从 Typeless 历史学习常用词") {
+                busy = true
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let n = HabitStore.shared.importTypeless()
+                    DispatchQueue.main.async { busy = false; note = n > 0 ? "学到 \(n) 个常用词，下次说话就会用上。" : "没读到可以学的内容。" }
+                }
+            }.disabled(busy)
+            Text(note).font(.caption).foregroundStyle(.secondary)
         }
     }
 }

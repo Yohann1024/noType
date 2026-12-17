@@ -400,6 +400,30 @@ final class LocalASR: ObservableObject, @unchecked Sendable {
 
     /// 本地转写音频文件（若传入已有 wav 路径则直接复用，否则落临时文件；若已启用声纹过滤则自动滤除旁人讲话）
     func transcribe(wav: Data, fileURL: URL? = nil, settings s: Settings) async throws -> String {
+        try await listen(wav: wav, fileURL: fileURL, settings: s).text
+    }
+
+    /// 识别后再核对一遍：读音像常用词、词典或屏幕上文字的地方，让模型对着同一段录音判断哪个更像。
+    /// 几乎不花时间，也不需要别的模型。unsure 是差一点、要结合整句话才能定的
+    func listen(wav: Data, fileURL: URL? = nil, settings s: Settings, screen: String = "") async throws -> Heard {
+        let raw = try await recognize(wav: wav, fileURL: fileURL, settings: s)
+        guard !raw.isEmpty, s.language == "zh" || s.language == "auto" else { return Heard(text: raw) }
+        let words = await MainActor.run { AppState.shared.dictionary }
+        var weight = HabitStore.shared.counts
+        for w in words { weight[w.word, default: 0] += 20 }   // 自己加进词典的词，当常用词看
+        let hints = HabitWords.hints(in: raw, habits: HabitStore.shared.counts, words: words, screen: screen)
+        guard !hints.isEmpty,
+              let r = try? await sendCommand(["cmd": "score", "items": hints.map { [$0.heard, $0.word] }]),
+              let scores = r["scores"] as? [Double], scores.count == hints.count else { return Heard(text: raw) }
+        var done = HabitWords.settle(raw, hints, scores, weight: weight)
+        // 读音也像词典里的词（多半是人名）：以词典为准，不拿普通词去干扰
+        done.unsure.removeAll { h in words.contains { $0.word != h.word && !words.contains { $0.word == h.word } && HabitWords.alike($0.word, h.heard) } }
+        return Heard(text: done.text, unsure: done.unsure)
+    }
+
+    struct Heard { var text: String; var unsure: [HabitWords.Hint] = [] }
+
+    private func recognize(wav: Data, fileURL: URL?, settings s: Settings) async throws -> String {
         try await ensureEnvironment()
         let model = try await prepareModel(s.localASRModel, hfMirror: s.hfMirror)
         try await ensureProcessRunning(hfMirror: s.hfMirror)

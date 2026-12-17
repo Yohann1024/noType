@@ -95,15 +95,38 @@ final class Recorder {
     }
 
     /// 在不中断录音的前提下，拷贝 [fromByteOffset ..< currentEnd] 的 16kHz WAV 切片（用于边说边出字）
-    func snapshotWAV(fromByteOffset: Int) -> (wav: Data, endByteOffset: Int, duration: Double) {
+    func snapshotWAV(fromByteOffset: Int, to limit: Int = .max) -> (wav: Data, endByteOffset: Int, duration: Double, hasSpeech: Bool) {
         lock.lock()
-        let end = pcm.count
+        let end = min(pcm.count, limit)
         let start = min(max(0, fromByteOffset), end)
         let slice = start < end ? pcm.subdata(in: start..<end) : Data()
         lock.unlock()
         let prepared = Recorder.prepareAudio(pcm: slice, rate: Int(sampleRate), trimSilence: false)
         let dur = Double(slice.count) / 2 / sampleRate
-        return (prepared.wav, end, dur)
+        return (prepared.wav, end, dur, prepared.hasSpeech)
+    }
+
+    /// 从 start 往后至少录了 minSeconds 秒、而且刚好停顿了一下，就返回停顿中间的位置
+    func pauseCut(after start: Int, minSeconds: Double) -> Int? {
+        let win = 320 * 2   // 20 毫秒
+        lock.lock()
+        let end = pcm.count / 2 * 2
+        guard Double(end - start) / 2 / sampleRate >= minSeconds else { lock.unlock(); return nil }
+        let recent = pcm.subdata(in: max(start, end - 16000 * 2 * 5)..<end)
+        lock.unlock()
+        let v = recent.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        var rms: [Float] = []
+        var i = 0
+        while i + win / 2 <= v.count {
+            var sum: Float = 0
+            for x in v[i..<(i + win / 2)] { let f = Float(x) / 32768; sum += f * f }
+            rms.append((sum / Float(win / 2)).squareRoot()); i += win / 2
+        }
+        let quiet = 20   // 连着 0.4 秒都明显比说话声小
+        guard rms.count > quiet * 2 else { return nil }
+        let loud = rms.sorted()[rms.count * 8 / 10]
+        guard rms.suffix(quiet).allSatisfy({ $0 < max(0.0012, loud * 0.22) }) else { return nil }
+        return end - quiet / 2 * win
     }
 
     /// 立刻返回，麦克风在后台打开；打不开时在主线程回调 onFail

@@ -16,6 +16,7 @@ struct InputContext {
     var windowTitle: String = ""
     var beforeCursor: String = ""
     var afterCursor: String = ""
+    var screen: String = ""   // 当前窗口里看得见的文字，只在本机用来挑词，不发给 AI
 
     var isEmpty: Bool {
         windowTitle.isEmpty && beforeCursor.isEmpty && afterCursor.isEmpty
@@ -278,6 +279,32 @@ enum TextIO {
         }
         ctx.beforeCursor = String(text.suffix(240))
         return ctx
+    }
+
+    /// 当前窗口里看得见的文字。只留在内存里给本机挑词，不保存、不发送；读太久就停
+    static func visibleText(maxChars: Int = 8000, seconds: Double = 0.8) -> String {
+        guard AXIsProcessTrusted(), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return "" }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        var win: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &win) == .success, let win else { return "" }
+        let stop = Date().addingTimeInterval(seconds)
+        var queue = [win as! AXUIElement], next = 0, chars = 0
+        var out: [String] = []
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute, kAXTitleAttribute, kAXVisibleChildrenAttribute, kAXChildrenAttribute] as CFArray
+        while next < queue.count, next < 4000, chars < maxChars, Date() < stop {
+            let el = queue[next]; next += 1
+            var ref: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(el, keys, AXCopyMultipleAttributeOptions(), &ref) == .success, let v = ref as? [AnyObject], v.count == 6 else { continue }
+            if (v[1] as? String) == "AXSecureTextField" { continue }
+            for s in [v[2] as? String, v[3] as? String] {
+                guard let s, s.count >= 2 else { continue }
+                out.append(String(s.prefix(1500))); chars += min(s.count, 1500)
+            }
+            let kids = (v[4] as? [AXUIElement]) ?? (v[5] as? [AXUIElement]) ?? []
+            queue.append(contentsOf: kids.prefix(400))
+        }
+        return out.joined(separator: "\n")
     }
 
     /// 读取当前聚焦输入框的快照（用于监听用户粘贴后的手动纠正；自动跳过密码框）

@@ -299,6 +299,62 @@ class ASRWorker:
         self.model = None
         self.model_id = ""
         self.vp = VoiceprintFilter()
+        # 最近一次识别的每一段：文字 + 编码后的声音，给候选词打分时直接用，不必重新编码
+        self.kept: list = []
+
+    def _decode_keep(self, samples, lang: str, mode: str):
+        """和模型自带的 generate 一样逐字解码，但把编码后的声音留下来。"""
+        import mlx.core as mx
+
+        m = self.model
+        feats, lengths = m._frontend([mx.array(samples)])
+        feats = feats.astype(m.model["encoder"].subsampler.layers[0].weight.dtype)
+        encoded, valid, _ = m.encode(feats, lengths)
+        memory = m.model["decoder"].proj(encoded)
+        cache, ids, tokens = m.make_cache(), mx.array([m.prompt_tokens(lang, mode)]), []
+        for _ in range(1024):
+            nxt = mx.argmax(m.decode(ids, memory, valid, cache)[:, -1], axis=-1)
+            t = int(nxt.item())
+            if t == m.config.eos_token_id:
+                break
+            tokens.append(t)
+            ids = nxt[:, None]
+        text = m._tokenizer.decode(tokens, skip_special_tokens=True).strip()
+        return text, memory, valid
+
+    def _can_score(self) -> bool:
+        m = self.model
+        return all(hasattr(m, a) for a in ("_frontend", "encode", "decode", "prompt_tokens", "make_cache", "_tokenizer")) and "v2" in type(m).__module__
+
+    def score(self, items: list) -> dict:
+        """把候选词放回原句，对着录音重新打分。返回每个候选比原来低多少（0 表示一样像）。"""
+        import mlx.core as mx
+        import numpy as np
+
+        t0 = time.perf_counter()
+        out = [None] * len(items)
+        for text, memory, valid, lang, mode in self.kept:
+            todo = [(i, h, w) for i, (h, w) in enumerate(items) if h and w and h in text and out[i] is None]
+            if not todo:
+                continue
+            m = self.model
+            prompt = m.prompt_tokens(lang, mode)
+            rows = [m._tokenizer.encode(t, add_special_tokens=False).ids + [m.config.eos_token_id]
+                    for t in [text] + [text.replace(h, w) for _, h, w in todo]]
+            sums = []
+            for b in range(0, len(rows), 24):
+                part = rows[b : b + 24]
+                width = max(map(len, part))
+                ids = mx.array([prompt + r + [0] * (width - len(r)) for r in part])
+                k = len(part)
+                logits = m.decode(ids[:, :-1], mx.repeat(memory, k, 0), mx.repeat(valid, k, 0), m.make_cache())
+                lp = logits[:, len(prompt) - 1 :].astype(mx.float32)
+                got = mx.take_along_axis(lp, ids[:, len(prompt) :][..., None], -1)[..., 0] - mx.logsumexp(lp, -1)
+                got = np.array(got)
+                sums += [float(got[i, : len(r)].sum()) for i, r in enumerate(part)]
+            for (i, h, _), s in zip(todo, sums[1:]):
+                out[i] = round((s - sums[0]) / max(1, text.count(h)), 2)
+        return {"ok": True, "scores": [-99.0 if v is None else v for v in out], "elapsed": round(time.perf_counter() - t0, 3)}
 
     def _resolve_local_snapshot(self, model_id: str) -> str | None:
         """If the HF model is already cached locally, return its snapshot path for instant 100% offline loading."""
@@ -366,6 +422,7 @@ class ASRWorker:
     def unload_model(self, emit: bool = True) -> dict:
         self.model = None
         self.model_id = ""
+        self.kept = []
         try:
             import gc
             import mlx.core as mx
@@ -425,8 +482,16 @@ class ASRWorker:
         # 对超过 33 秒的长录音，按 Silero VAD 自然停顿切分，避免在音节中间硬切造成错字或截断
         chunks = self.vp.smart_chunk_long_audio(audio_samples, max_chunk_sec=33.0)
         texts = []
+        self.kept = []
+        keep = self._can_score()
         for ch in chunks:
             if len(ch) < 400:
+                continue
+            if keep:
+                t, memory, valid = self._decode_keep(ch, lang, mode)
+                if t:
+                    texts.append(t)
+                    self.kept.append((t, memory, valid, lang, mode))
                 continue
             res = self.model.generate(
                 ch,
@@ -473,6 +538,8 @@ class ASRWorker:
                 voiceprint_path=req.get("voiceprint_path", ""),
                 voiceprint_threshold=req.get("voiceprint_threshold", 0.45),
             )
+        if cmd == "score":
+            return self.score([(str(a), str(b)) for a, b in (req.get("items") or [])])
         if cmd == "quit":
             self.unload_model(emit=False)
             return {"ok": True, "quit": True}

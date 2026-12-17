@@ -210,6 +210,9 @@ final class Controller {
             Task.detached(priority: .userInitiated) {
                 let c = TextIO.captureInputContext()
                 await MainActor.run { [weak self] in if let self, self.round == r, self.state == .recording { self.inputContext = c } }
+                // 看得见的文字读得慢一些，读完再补上；只在本机挑词用
+                let seen = TextIO.visibleText()
+                await MainActor.run { [weak self] in if let self, self.round == r, self.state == .recording { self.inputContext.screen = seen } }
             }
         }
         state = .recording
@@ -234,9 +237,10 @@ final class Controller {
             startLiveStreaming()
         } else {
             stopLiveStreaming()
-        activeCommitTask?.cancel()
-        activeCommitTask = nil
+            activeCommitTask?.cancel()
+            activeCommitTask = nil
         }
+        beginEarly()
     }
 
     private func startLiveStreaming() {
@@ -262,7 +266,7 @@ final class Controller {
 
                 // 1) 句间停顿 >= 0.72s 或单段连续说话 >= 12s：立刻转写整理并直接打进当前输入框
                 if self.hasSpokenInChunk && uncommittedSec >= 0.55 && (silenceSec >= 0.72 || uncommittedSec >= 12.0) {
-                    let (sliceWAV, endByte, _) = self.recorder.snapshotWAV(fromByteOffset: self.chunkStartByte)
+                    let (sliceWAV, endByte, _, _) = self.recorder.snapshotWAV(fromByteOffset: self.chunkStartByte)
                     self.chunkStartByte = endByte
                     self.hasSpokenInChunk = false
                     self.overlay.model.liveText = ""
@@ -278,7 +282,7 @@ final class Controller {
                 // 2) 正在说话中：每 ~0.65s 刷新一次底部实时字幕预览
                 if self.hasSpokenInChunk && uncommittedSec >= 0.45 && now.timeIntervalSince(lastPreviewAt) >= 0.65 {
                     let expectedStart = self.chunkStartByte
-                    let (sliceWAV, _, _) = self.recorder.snapshotWAV(fromByteOffset: expectedStart)
+                    let (sliceWAV, _, _, _) = self.recorder.snapshotWAV(fromByteOffset: expectedStart)
                     lastPreviewAt = now
                     if let preview = try? await LocalASR.shared.transcribe(wav: sliceWAV, settings: self.st.settings),
                        !Task.isCancelled,
@@ -291,6 +295,63 @@ final class Controller {
                 }
             }
         }
+    }
+
+    // MARK: 边说边识别
+
+    /// 说话中途每遇到停顿，就把前面那截先识别掉，松手时只剩最后一小段。切分长度和整段识别时一样，不影响准确率
+    struct Early { var parts: [Task<LocalASR.Heard?, Never>]; var tail: Data; var tailHasSpeech: Bool }
+    private var earlyTask: Task<Void, Never>?
+    private var earlyParts: [Task<LocalASR.Heard?, Never>] = []
+    private var earlyStart = 0
+
+    private func beginEarly() {
+        earlyTask?.cancel()
+        earlyParts = []
+        earlyStart = 0
+        let s = st.settings
+        // 声纹过滤要看整段，不拆
+        guard s.asrBackend == .local, !s.voiceprintEnabled, !isLiveStreamingActive else { return }
+        earlyTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard let self, !Task.isCancelled, self.state == .recording else { break }
+                guard let cut = self.recorder.pauseCut(after: self.earlyStart, minSeconds: 20) else { continue }
+                let piece = self.recorder.snapshotWAV(fromByteOffset: self.earlyStart, to: cut)
+                self.earlyStart = cut
+                guard piece.hasSpeech else { continue }
+                let screen = self.inputContext.screen
+                self.earlyParts.append(Task { try? await LocalASR.shared.listen(wav: piece.wav, settings: s, screen: screen) })
+            }
+        }
+    }
+
+    /// 在 recorder.stop() 之前调用，取走最后一截
+    private func endEarly() -> Early? {
+        earlyTask?.cancel()
+        earlyTask = nil
+        defer { earlyParts = [] }
+        guard !earlyParts.isEmpty else { return nil }
+        let t = recorder.snapshotWAV(fromByteOffset: earlyStart)
+        return Early(parts: earlyParts, tail: t.wav, tailHasSpeech: t.hasSpeech && t.duration >= 0.3)
+    }
+
+    private func hear(_ early: Early?, wav: Data, fileURL: URL, settings s: Settings, screen: String) async throws -> LocalASR.Heard {
+        if let early {
+            var all = LocalASR.Heard(text: "")
+            var ok = true
+            for p in early.parts {
+                guard let h = await p.value else { ok = false; break }
+                // 停顿处模型总爱加句号，其实话还没说完；换成逗号，断句交给整理
+                all.text += h.text.replacingOccurrences(of: "[。.]$", with: ",", options: .regularExpression)
+                all.unsure += h.unsure
+            }
+            if ok, early.tailHasSpeech {
+                if let h = try? await ASR.listen(wav: early.tail, settings: s, screen: screen) { all.text += h.text; all.unsure += h.unsure } else { ok = false }
+            }
+            if ok, !all.text.isEmpty { return all }
+        }
+        return try await ASR.listen(wav: wav, fileURL: fileURL, settings: s, screen: screen)
     }
 
     private func stopLiveStreaming() {
@@ -348,6 +409,7 @@ final class Controller {
         let hadTailSpeech = hasSpokenInChunk
         stopLiveStreaming()
 
+        let early = endEarly()
         let (wav, dur, hasSpeech) = recorder.stop()
         AudioDevices.unmuteOutput()
         guard dur >= 0.4 else {
@@ -397,7 +459,7 @@ final class Controller {
         overlay.show(.processing)
         let (m, a, target, ctx, sel) = (mode, app, targetApp, inputContext, selectionTask)
         work = Task { @MainActor [weak self] in
-            await self?.process(wav: wav, fileURL: fileURL, duration: dur, file: file, mode: m, app: a, targetApp: target, context: ctx, selection: sel)
+            await self?.process(early: early, wav: wav, fileURL: fileURL, duration: dur, file: file, mode: m, app: a, targetApp: target, context: ctx, selection: sel)
         }
     }
 
@@ -491,6 +553,9 @@ final class Controller {
         switch state {
         case .idle: return
         case .recording:
+            earlyTask?.cancel()
+            earlyParts.forEach { $0.cancel() }
+            earlyParts = []
             _ = recorder.stop()
             AudioDevices.unmuteOutput()
         case .processing:
@@ -515,7 +580,7 @@ final class Controller {
     }
 
     @MainActor
-    private func process(wav: Data, fileURL: URL, duration: Double, file: String, mode: Mode, app: String, targetApp: NSRunningApplication?, context: InputContext, selection: Task<String, Never>?) async {
+    private func process(early: Early?, wav: Data, fileURL: URL, duration: Double, file: String, mode: Mode, app: String, targetApp: NSRunningApplication?, context: InputContext, selection: Task<String, Never>?) async {
         let s = st.settings
         func fail(_ msg: String) {
             state = .idle
@@ -523,7 +588,8 @@ final class Controller {
             overlay.show(.message(msg, isError: true), autoHide: 4)
         }
         do {
-            var raw = try await ASR.transcribe(wav: wav, fileURL: fileURL, settings: s)
+            let heard = try await hear(early, wav: wav, fileURL: fileURL, settings: s, screen: context.screen)
+            var raw = heard.text
             if Task.isCancelled { return }
             guard !raw.isEmpty else {
                 try? FileManager.default.removeItem(at: fileURL)
@@ -562,7 +628,8 @@ final class Controller {
                 words: st.dictionary,
                 snippets: st.snippets,
                 facts: st.personalFacts,
-                style: st.styleProfile
+                style: st.styleProfile,
+                unsure: heard.unsure
             )
             if Task.isCancelled { return }
             state = .idle
@@ -654,7 +721,8 @@ final class Controller {
         words: [DictWord],
         snippets: [VoiceSnippet] = [],
         facts: [PersonalFact] = [],
-        style: StyleProfile
+        style: StyleProfile,
+        unsure: [HabitWords.Hint] = []
     ) async throws -> Output {
         switch mode {
         case .dictate:
@@ -662,26 +730,30 @@ final class Controller {
             if let expanded = SnippetMatcher.exactMatch(raw: raw, snippets: snippets) {
                 return Output(kind: .insert, text: expanded)
             }
-            if s.polish, let quick = VoiceCommand.quickText(raw, words: words) {
+            let latin = HabitWords.latin(HabitStore.shared.counts)
+            if s.polish, unsure.isEmpty, let quick = VoiceCommand.quickText(raw, words: words) {
                 return Output(kind: .insert, text: quick)
             }
             guard s.polish, !s.deepseekKey.isEmpty else {
                 let fallback = SnippetMatcher.inlineExpand(raw, snippets: snippets)
                 return Output(kind: .insert, text: fallback, warning: s.polish ? "没填 DeepSeek key，输出的是未整理的原文" : nil)
             }
+            let near = SoundMatch.relevant(words, to: raw)
             do {
                 let t = try await DeepSeek.chat(
                     system: Prompts.dictate(
                         app: app,
                         context: context,
-                        words: SoundMatch.relevant(words, to: raw),
+                        words: near,
                         occupation: s.occupation,
                         terms: s.occupationTerms,
                         snippets: snippets,
                         facts: facts,
                         style: style,
                         styleEnabled: s.autoLearnStyle,
-                        autoFormat: s.autoFormat
+                        autoFormat: s.autoFormat,
+                        hints: unsure,
+                        latin: latin
                     ),
                     user: "<transcript>\n\(raw)\n</transcript>",
                     fast: true,
@@ -690,7 +762,10 @@ final class Controller {
                 if t == Prompts.cancelSentinel || t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return Output(kind: .cancelled, text: "")
                 }
-                let finalOut = SnippetMatcher.inlineExpand(t, snippets: snippets)
+                // 快捷短语展开后的内容不参与比对，否则会被当成 AI 自己加的
+                let checked = snippets.contains { !$0.expansion.isEmpty && t.contains($0.expansion) } ? t
+                    : EditGuard.check(raw: raw, out: t, licensed: near.map(\.word) + s.occupationTerms + latin + unsure.map(\.word)).text
+                let finalOut = SnippetMatcher.inlineExpand(checked, snippets: snippets)
                 // 整理结果比原文长出一大截（且不含快捷短语展开），多半是模型在答题而不是整理，退回原文
                 let maxAllowed = raw.count * 3 + 60 + SnippetMatcher.expandedLength(in: finalOut, snippets: snippets)
                 if finalOut.count > maxAllowed { return Output(kind: .insert, text: raw) }
@@ -735,6 +810,12 @@ final class Controller {
             if let a = body.firstIndex(of: "{"), let b = body.lastIndex(of: "}"), a < b { body = String(body[a...b]) }
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any],
                   let content = obj["content"] as? String else {
+                // 回答里带了没转义的引号，JSON 就解析不了：直接把正文取出来，别把代码显示给用户
+                if let k = body.range(of: #""content"\s*:\s*""#, options: .regularExpression), let e = body.range(of: #""\s*\}\s*$"#, options: .regularExpression), k.upperBound <= e.lowerBound {
+                    let c = body[k.upperBound..<e.lowerBound].replacingOccurrences(of: "\\n", with: "\n").replacingOccurrences(of: "\\\"", with: "\"")
+                    let write = body[..<k.lowerBound].range(of: #""type"\s*:\s*"(write|edit)""#, options: .regularExpression) != nil
+                    return Output(kind: write ? .insert : .answer, text: c)
+                }
                 return Output(kind: .answer, text: reply)
             }
             switch obj["type"] as? String {

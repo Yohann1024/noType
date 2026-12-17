@@ -45,6 +45,13 @@ enum SoundMatch {
         return t
     }
 
+    /// 两个音节是否容易听混：完全同音，或声母、韵母有一个相同
+    static func near(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let x = split(a), y = split(b)
+        return !x.1.isEmpty && !y.1.isEmpty && (x.0 == y.0 || x.1 == y.1)
+    }
+
     private static func split(_ s: String) -> (String, String) {
         guard let i = s.firstIndex(where: { "aeiouv".contains($0) }) else { return (s, "") }
         return (String(s[..<i]), String(s[i...]))

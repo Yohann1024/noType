@@ -412,6 +412,7 @@ final class AppState: ObservableObject {
         // 升级上来的老用户不再走引导
         if !settings.onboardingDone, settings.onboardingStep == 0, !history.isEmpty || !settings.deepseekKey.isEmpty { settings.onboardingDone = true }
         pruneHistory()
+        HabitStore.shared.load(dir: dir, texts: history.filter { $0.mode == .dictate }.map { $0.correctedText ?? $0.text })
     }
 
     func refreshVoiceprintStatus() {
@@ -450,6 +451,7 @@ final class AppState: ObservableObject {
         }
         history.insert(item, at: 0)
         lastTranscript = item.text
+        if item.mode == .dictate { HabitStore.shared.add(item.correctedText ?? item.text) }
     }
 
     /// 「粘贴上一条」用；不保存历史时也要能用，所以单独存一份在内存
