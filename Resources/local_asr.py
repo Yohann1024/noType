@@ -37,6 +37,16 @@ def emit_status(state: str, model: str = "", message: str = "") -> None:
     send({"event": "status", "state": state, "model": model, "message": message})
 
 
+CACHE_LIMIT = 512 * 1024 * 1024
+
+
+def release_cache() -> None:
+    """一句话处理完就把显存还给系统，不等下一句。"""
+    mx = sys.modules.get("mlx.core")
+    if mx is not None:
+        mx.clear_cache()
+
+
 class VoiceprintFilter:
     """Silero VAD + 3D-Speaker CAM++ local speaker verification filter."""
 
@@ -342,8 +352,8 @@ class ASRWorker:
             rows = [m._tokenizer.encode(t, add_special_tokens=False).ids + [m.config.eos_token_id]
                     for t in [text] + [text.replace(h, w) for _, h, w in todo]]
             sums = []
-            for b in range(0, len(rows), 24):
-                part = rows[b : b + 24]
+            for b in range(0, len(rows), 8):
+                part = rows[b : b + 8]
                 width = max(map(len, part))
                 ids = mx.array([prompt + r + [0] * (width - len(r)) for r in part])
                 k = len(part)
@@ -397,7 +407,11 @@ class ASRWorker:
         t0 = time.perf_counter()
 
         from mlx_audio.stt import load
+        import mlx.core as mx
         import numpy as np
+
+        # MLX 默认几乎不限制缓存，每句话长短不同就不断攒新的，几小时能攒到几十 GB
+        mx.set_cache_limit(CACHE_LIMIT)
 
         model = load(local_snap or model_id)
         # Short silent warmup so Metal kernels compile before the first user dictation
@@ -561,6 +575,9 @@ def main() -> None:
             if req_id is not None:
                 resp["id"] = req_id
             send(resp)
+            # 结果先发出去再清，不耽误出字；识别完紧接着要核对，留到核对后再清
+            if req.get("cmd") == "score":
+                release_cache()
             if resp.get("quit"):
                 break
         except Exception as exc:
