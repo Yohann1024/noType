@@ -43,6 +43,34 @@ public sealed class Recorder
         _in = w;
     }
 
+    /// 录音中途取一段
+    public byte[] Slice(int from, int to = int.MaxValue)
+    {
+        lock (_gate) { to = (int)Math.Min(to, _pcm.Length); return to <= from ? [] : _pcm.GetBuffer().AsSpan(from, to - from).ToArray(); }
+    }
+
+    /// 从 start 往后至少录了 minSeconds 秒、而且刚好停顿了一下，就返回停顿中间的位置
+    public int? PauseCut(int start, double minSeconds)
+    {
+        int end; lock (_gate) end = (int)_pcm.Length / 2 * 2;
+        return (end - start) / 32000.0 < minSeconds ? null : Pause(Slice(Math.Max(start, end - 160000), end)) is { } back ? end - back : null;
+    }
+
+    /// 末尾有连着 0.4 秒明显比说话声小，返回停顿中间离末尾多少字节
+    internal static int? Pause(byte[] recent)
+    {
+        const int win = 640, quiet = 20;                   // 20 毫秒一格
+        var rms = new List<double>();
+        for (var i = 0; i + win <= recent.Length; i += win)
+        {
+            double sum = 0; for (var k = i; k < i + win; k += 2) { var v = BitConverter.ToInt16(recent, k) / 32768.0; sum += v * v; }
+            rms.Add(Math.Sqrt(sum / (win / 2)));
+        }
+        if (rms.Count <= quiet * 2) return null;
+        var loud = rms.Order().ElementAt(rms.Count * 8 / 10);
+        return rms.TakeLast(quiet).All(v => v < Math.Max(0.0012, loud * 0.22)) ? quiet / 2 * win : null;
+    }
+
     public (byte[] pcm, double seconds, float peak) Stop()
     {
         Close();

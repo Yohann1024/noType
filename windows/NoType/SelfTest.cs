@@ -52,6 +52,25 @@ internal static class SelfTest
         var o = await Pipeline.Produce("明天下午三点开会", Mode.Dictate, "x", "", "", "", Store.Settings, [], []);
         Check("没 key 也能出原话", o.Text == "明天下午三点开会" && o.Warning is not null);
 
+        // 分词、常用词、改动检查
+        var cutUp = WordBreak.Split("之后查看详情").Select(x => "之后查看详情".Substring(x.start, x.len)).ToList();
+        Check("系统分词可用", WordBreak.Ready && cutUp.Contains("查看"), string.Join("|", cutUp));
+        var count = HabitWords.Count(Enumerable.Repeat("客户已付定金，去 CRM 点查看详情。", 8)); var hs = HabitWords.Hints("销售点击以负定金,在CM里点查看行情", count, []);
+        Check("听错的地方能挑出来", hs.Contains(new("以负", "已付")) && hs.Contains(new("CM", "CRM")), string.Join(" ", hs.Select(h => h.Heard + "→" + h.Word)));
+        var (fixedText, left) = HabitWords.Settle("销售点击以负定金", [new("以负", "已付"), new("点击", "天机")], [-0.1, -20], count, []);
+        Check("同音的直接换", fixedText == "销售点击已付定金" && left.Count == 0, fixedText);
+        string G(string a, string b, string seen = "") => EditGuard.Check(a, b, [], seen);
+        Check("整句被删会补回", G("这个今天能发出去不,没有烟了,好着急啊。", "今天能发出去不，好着急啊") == "今天能发出去不，没有烟了，好着急啊");
+        Check("硬换词会退回", G("视频分析里面定金列表基本没变", "视频分析里面，定价列表基本没变") == "视频分析里面，定金列表基本没变");
+        Check("重复合并不算删", G("你直接内置就行了,内置几关就可以了", "你直接内置几关就行") == "你直接内置几关就行");
+        Check("改口和数字写法放行", G("下午三点,不对,四点开会,平均零点零五秒", "下午 4 点开会，平均 0.05 秒") == "下午 4 点开会，平均 0.05 秒");
+        Check("窗口里的英文名放行", G("这个Tab软件有发布吗", "这个 noType 软件有发布吗", "noType - 文档").Contains("noType"));
+        Check("带引号的回答不露代码", Pipeline.Salvage("{\"type\":\"answer\",\"content\":\"是\"毛诗\"的发祥地\"}") == new Output(Kind.Answer, "是\"毛诗\"的发祥地"));
+        Check("去重复的规则在", Prompts.Dictate("x", "", [], [], Store.Settings, [new("行情", "详情")], ["CRM"]) is var pp && pp.Contains("同一个意思只说一遍") && pp.Contains("「行情」可能是「详情」") && pp.Contains("CRM") && !pp.Contains("\\("));
+        // 停顿判断：3 秒声音 + 0.5 秒安静
+        var talk = new byte[32000 * 35 / 10]; for (var i = 0; i < 48000; i++) BitConverter.TryWriteBytes(talk.AsSpan(i * 2), (short)(6000 * Math.Sin(i * 0.1)));
+        Check("停顿能认出来", Recorder.Pause(talk) is > 0 && Recorder.Pause(talk[..96000]) is null);
+
         // 快捷键状态机
         var ev = new List<string>(); var k = new Hotkeys(Dispatcher.CurrentDispatcher);
         k.Start += m => ev.Add("start"); k.Switch += m => ev.Add("switch" + m); k.HandsFree += () => ev.Add("free"); k.Finish += () => ev.Add("finish"); k.Cancel += s => ev.Add("cancel" + s);
@@ -61,6 +80,7 @@ internal static class SelfTest
         Check("随便问", await Play((0xA5, true, 60), (0x20, true, 30), (0x20, false, 10), (0xA5, false, 60), (0xA5, true, 10), (0xA5, false, 0)) is "start,switchAsk,free,finish");
         Check("翻译", await Play((0xA5, true, 60), (0xA1, true, 30), (0xA1, false, 10), (0xA5, false, 0)) is "start,switchTranslate,free");
         Check("Esc 取消", await Play((0xA5, true, 50), (0xA5, false, 50), (0x1B, true, 10), (0x1B, false, 0)) is "start,free,cancelFalse");
+        k.Processing = true; Check("整理中也能按", await Play((0xA5, true, 50), (0xA5, false, 0)) is "start,free"); k.Processing = false;
         Check("监听能装上", k.Install()); k.Dispose();
 
         // 真的往一个输入框里打字
@@ -71,6 +91,7 @@ internal static class SelfTest
         if (front) Check("文字打进输入框", box.Text.Replace("\r\n", "\n") == "测试上屏：Hello 你好\n第二行", box.Text + note); else _log.WriteLine("跳过 上屏测试：这台机器不给前台焦点");
         await Task.Delay(1200); Check("剪贴板还原", Clipboard.GetText() == "原来的剪贴板");
         if (front) { var f = await TextIO.Focused(); Check("能读到输入框", f is not null && f.Value.text.Contains("Hello")); box.SelectAll(); await Task.Delay(100); Check("能读到选中的文字", (await TextIO.Selected()).Contains("第二行")); }
+        var seen = await TextIO.Visible(new System.Windows.Interop.WindowInteropHelper(w).Handle); Check("能读窗口文字", seen is not null, $"{seen?.Length} 字");
         w.Close();
 
         // 界面截图
@@ -102,6 +123,14 @@ internal static class SelfTest
         {
             var x = Recorder.Floats(Recorder.ReadPcm(f)); sw.Restart(); var t = await LocalAsr.Transcribe(x, Path.GetFileName(f).Contains("_en") ? "en" : "zh", false, default);
             Check($"识别 {Path.GetFileName(f)}", t.Length > 4, $"{x.Length / 16000.0:F1} 秒录音用时 {sw.ElapsedMilliseconds} 毫秒，{Environment.ProcessorCount} 核 → {t}");
+        }
+        {
+            // 核对：把原句里的词换成同音字，录音应该更像原来的
+            var f = Directory.GetFiles(Environment.CurrentDirectory, "test_zh10.wav").First(); var x = Recorder.Floats(Recorder.ReadPcm(f));
+            using var cm = new CohereModel(LocalAsr.Dir); var t = cm.Transcribe(x); var han = System.Text.RegularExpressions.Regex.Match(t, "[一-鿿]{2}").Value;
+            sw.Restart(); var sc = cm.Score([new(han, han), new(han, "苹果"), new("不存在的词", "x")]);
+            Check("录音核对", Math.Abs(sc[0]) < 1.5 && sc[1] < -6 && sc[2] <= -99, $"{han}：原词 {sc[0]}，乱换 {sc[1]}，用时 {sw.ElapsedMilliseconds} 毫秒");
+            var lh = await LocalAsr.Listen(x, "zh", false, [], "", default); Check("完整识别流程", lh.Text.Length > 4, lh.Text);
         }
         Check("静音不瞎编", (await LocalAsr.Transcribe(new float[16000 * 3], "zh", false, default)).Trim().Length < 6);
         _log.WriteLine($"CPU VNNI：{System.Runtime.Intrinsics.X86.AvxVnni.IsSupported || System.Runtime.Intrinsics.X86.Avx512F.IsSupported}，{Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER")}");

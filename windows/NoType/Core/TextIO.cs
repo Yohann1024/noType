@@ -102,6 +102,28 @@ public static class TextIO
 
     public static Task<string?> Read(AutomationElement e) => Uia(() => ReadBox(e));
 
+    /// 当前窗口里看得见的文字。只留在内存里给本机挑词，不保存、不发送；读太久就停
+    public static Task<string?> Visible(nint hwnd, int maxChars = 8000) => Uia<string>(() =>
+    {
+        var stop = Environment.TickCount64 + 900; var o = new System.Text.StringBuilder();
+        var cache = new CacheRequest { TreeScope = TreeScope.Element }; cache.Add(AutomationElement.NameProperty); cache.Add(AutomationElement.IsPasswordProperty); cache.Add(AutomationElement.IsOffscreenProperty);
+        using (cache.Activate())
+        {
+            var q = new Queue<AutomationElement>(); q.Enqueue(AutomationElement.FromHandle(hwnd)); var walk = TreeWalker.ControlViewWalker; var n = 0;
+            while (q.Count > 0 && n++ < 3000 && o.Length < maxChars && Environment.TickCount64 < stop)
+            {
+                var e = q.Dequeue();
+                for (var c = walk.GetFirstChild(e, cache); c is not null && Environment.TickCount64 < stop; c = walk.GetNextSibling(c, cache))
+                {
+                    if (c.Cached.IsPassword || c.Cached.IsOffscreen) continue;
+                    if (c.Cached.Name is { Length: >= 2 } t) o.Append(t.Length > 1500 ? t[..1500] : t).Append('\n');
+                    q.Enqueue(c);
+                }
+            }
+        }
+        return o.ToString();
+    }, 1500);
+
     private static string? ReadBox(AutomationElement e)
     {
         if (e.Current.IsPassword) return null;

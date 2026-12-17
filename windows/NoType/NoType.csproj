@@ -9,7 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>noType</AssemblyName>
     <RootNamespace>NoType</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Product>noType</Product>
     <Company>noType</Company>
     <ApplicationIcon>noType.ico</ApplicationIcon>

@@ -180,8 +180,9 @@ public sealed class MainWindow : Window
                 Ui.Toggle("提示音", null, s.Sounds, v => Set(() => s.Sounds = v)), Ui.Toggle("说话时静音电脑上的其他声音", null, s.MuteBackground, v => Set(() => s.MuteBackground = v))),
             Ui.Head("AI 整理（DeepSeek）"), Ui.Box(new KeyEditor()),
             Ui.Head("你的职业（可不填，用来听准专业词）"), Ui.Box(new JobEditor()),
-            Ui.Head("整理"), Ui.Group(Ui.Toggle("去口头语、处理改口、加标点", null, s.Polish, v => Set(() => s.Polish = v)), Ui.Toggle("多个要点自动分点", null, s.AutoFormat, v => Set(() => s.AutoFormat = v)),
-                Ui.Toggle("参考当前窗口标题", "帮助认准人名和项目名，标题会发给 DeepSeek", s.UseContext, v => Set(() => s.UseContext = v)), Ui.Toggle("改过的错字自动记进词典", "出字后一分半钟内会看那个输入框有没有被你改过", s.AutoLearn, v => Set(() => s.AutoLearn = v)),
+            Habits.CanImport ? Ui.Head("常用词") : null, Habits.CanImport ? Ui.Box(Learn()) : null,
+            Ui.Head("整理"), Ui.Group(Ui.Toggle("去口头语、合并重复的话、处理改口、加标点", null, s.Polish, v => Set(() => s.Polish = v)), Ui.Toggle("多个要点自动分点", null, s.AutoFormat, v => Set(() => s.AutoFormat = v)),
+                Ui.Toggle("参考当前窗口的内容", "帮助认准人名和项目名。窗口里的文字只在这台电脑上比对，标题会发给 DeepSeek", s.UseContext, v => Set(() => s.UseContext = v)), Ui.Toggle("改过的错字自动记进词典", "出字后一分半钟内会看那个输入框有没有被你改过", s.AutoLearn, v => Set(() => s.AutoLearn = v)),
                 Ui.Field("对文风的要求，比如：微信里句末不加句号", s.StyleRule, v => { s.StyleRule = v; Store.SaveSettings(); })),
             Ui.Head("语音识别"), Ui.Group(
                 Pick("在哪里识别", [("Local", "这台电脑（录音不上传）"), ("Cloud", "Cohere 云端")], s.Engine.ToString(), v => { s.Engine = Enum.Parse<Engine>(v); if (s.Engine == Engine.Local) _ = Quiet(LocalAsr.Prepare()); }),
@@ -192,6 +193,18 @@ public sealed class MainWindow : Window
                 Pick("历史保留", [("-1", "永久"), ("365", "1 年"), ("30", "1 个月"), ("7", "1 周"), ("1", "1 天"), ("0", "不保存")], s.HistoryDays.ToString(), v => { s.HistoryDays = int.Parse(v); Store.Prune(); }),
                 Ui.Bar(Ui.Text("重新看一遍引导"), Ui.Soft("打开", () => { s.OnboardingStep = 0; s.OnboardingDone = false; Store.SaveSettings(); Render(); })),
                 Ui.Bar(Ui.Text($"noType {typeof(App).Assembly.GetName().Version?.ToString(3)}", c: Ui.Sub), Ui.Plain("开源代码和更新", () => Controller.Open("https://github.com/Yohann1024/noType/releases")))));
+    }
+
+    private static UIElement Learn()
+    {
+        var note = Ui.Text(Habits.Imported ? "已经学过，可以再学一次更新。" : "用过 Typeless 的话，可以先学会你常说的词。只在这台电脑上数词，不上传，也不改动它的文件。", 13, Ui.Sub); Button? b = null;
+        b = Ui.Soft("从 Typeless 历史学习", async () =>
+        {
+            b!.IsEnabled = false; note.Text = "正在学…"; var n = 0;
+            try { n = await Task.Run(() => Habits.Import()); } catch (Exception e) { App.Log(e); }
+            note.Text = n > 0 ? $"学到 {n} 个常用词，下次说话就会用上。" : "没读到可以学的内容。"; b.IsEnabled = true;
+        });
+        return Ui.Bar(note, b);
     }
 
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";

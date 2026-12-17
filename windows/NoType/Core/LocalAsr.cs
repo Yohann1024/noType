@@ -14,7 +14,7 @@ public static class LocalAsr
     private const string Link = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" + Name + ".tar.bz2";
     private const string Sha = "9ebcb7a6e2717f685111d515e39e872bc54e9c2bd45c2b16a52e8b619b9cafb3";
     private static readonly string[] Files = ["cohere-encoder.int8.onnx", "cohere-decoder.int8.onnx", "tokens.txt"];
-    private static string Dir => Path.Combine(Store.Models, Name);
+    internal static string Dir => Path.Combine(Store.Models, Name);
 
     private static CohereModel? _model;
     private static Task? _prepare;
@@ -52,6 +52,32 @@ public static class LocalAsr
                 throw new UserError(Error);
             }
         });
+    }
+
+    public sealed record Heard(string Text, List<Hint> Unsure);
+
+    /// 识别后再核对一遍：读音像常用词、词典或屏幕上文字的地方，让模型对着同一段录音判断哪个更像
+    public static async Task<Heard> Listen(float[] samples, string lang, bool clean, IReadOnlyList<DictWord> words, string screen, CancellationToken ct)
+    {
+        await Prepare().WaitAsync(ct);
+        await Gate.WaitAsync(ct);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                var raw = _model!.Transcribe(samples, lang == "auto" ? "zh" : lang, clean, ct);
+                if (raw.Trim().Length == 0 || lang is not ("zh" or "auto")) return new Heard(raw, []);
+                try
+                {
+                    var habits = Habits.Counts; var hints = HabitWords.Hints(raw, habits, words, screen);
+                    if (hints.Count == 0) return new Heard(raw, []);
+                    var (text, unsure) = HabitWords.Settle(raw, hints, _model.Score(hints), habits, words);
+                    return new Heard(text, unsure);
+                }
+                catch (Exception e) when (e is not OperationCanceledException) { NoType.App.Log(e); return new Heard(raw, []); }   // 核对出错不影响出字
+            }, ct);
+        }
+        finally { Gate.Release(); }
     }
 
     public static async Task<string> Transcribe(float[] samples, string lang, bool clean, CancellationToken ct)

@@ -20,6 +20,11 @@ public sealed class Controller : IDisposable
     private (nint hwnd, string app, string title, int pid) _target;
     private Task<string>? _selection;
     private CancellationTokenSource? _work;
+    private Task<string?>? _screen;                        // 说话时在后台读，说完正好用
+    private (Mode mode, bool free)? _queued;               // 上一句还在整理时又按了说话键
+    private readonly DispatcherTimer _early = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private readonly List<Task<LocalAsr.Heard>> _parts = [];
+    private int _cut;
     public bool Busy => _state != State.Idle;
 
     public Controller(Dispatcher ui)
@@ -29,18 +34,20 @@ public sealed class Controller : IDisposable
         Keys.Start += m => Start(m);
         Keys.Switch += m =>
         {
+            if (_state == State.Processing && _queued is { } w) { _queued = (m, w.free); return; }
             if (_state != State.Recording) return;
             _mode = m; Overlay.Recording(m, false);
             if (m == Mode.Ask) _selection = TextIO.Selected();
         };
-        Keys.HandsFree += () => { if (_state == State.Recording) Overlay.Recording(_mode, true); };
-        Keys.Finish += () => _ = Finish();
-        Keys.Cancel += Cancel;
+        Keys.HandsFree += () => { if (_state == State.Processing && _queued is { } w) _queued = (w.mode, true); if (_state == State.Recording) Overlay.Recording(_mode, true); };
+        Keys.Finish += () => { if (_state == State.Processing) _queued = null; else _ = Finish(true); };
+        Keys.Cancel += silent => { if (_state == State.Processing && _queued is not null && silent) { _queued = null; return; } Cancel(silent); };
         Keys.PasteLast += () => _ = PasteLast();
         Overlay.CancelClicked += () => Cancel(false);
         Overlay.FinishClicked += () => _ = Finish();
         _rec.Level += v => ui.BeginInvoke(() => Overlay.Level(v));
         _limit.Tick += (_, _) => { if (_state == State.Recording && _rec.Seconds > 720) _ = Finish(); };
+        _early.Tick += (_, _) => Early();
         Learning.Learned += n => ui.BeginInvoke(() => { _learned.Enqueue(n); ShowLearned(); });
     }
 
@@ -56,6 +63,7 @@ public sealed class Controller : IDisposable
 
     public void Start(Mode m)
     {
+        if (_state == State.Processing) { _queued = (m, false); return; }
         if (_state != State.Idle) return;
         CorrectionWatch.Stop();
         Speaker.Restore();
@@ -68,15 +76,58 @@ public sealed class Controller : IDisposable
         Sounds.Start();
         Overlay.Recording(m, false);
         _limit.Start();
+        _screen = Store.Settings.UseContext ? TextIO.Visible(_target.hwnd) : null;
+        _parts.Clear(); _cut = 0; if (Store.Settings.Engine == Engine.Local && LocalAsr.Ready) _early.Start();
         Ai.Prewarm(Store.Settings);
         if (Store.Settings.MuteBackground)
             _ = Task.Delay(420).ContinueWith(_ => _ui.BeginInvoke(() => { if (_state == State.Recording) Speaker.Mute(); }));
     }
 
-    public async Task Finish()
+    /// 说话中途每遇到停顿，就把前面那截先识别掉，松手时只剩最后一小段
+    private void Early()
+    {
+        if (_state != State.Recording) { _early.Stop(); return; }
+        if (_rec.PauseCut(_cut, 20) is not { } at) return;
+        _parts.Add(Listen(_rec.Slice(_cut, at), CancellationToken.None)); _cut = at;
+    }
+
+    private async Task<LocalAsr.Heard> Listen(byte[] pcm, CancellationToken ct)
+    {
+        var s = Store.Settings;
+        if (s.Engine == Engine.Cloud) return new(await Ai.CohereTranscribe(Recorder.Wav(pcm), s, ct), []);
+        var screen = _screen is { IsCompletedSuccessfully: true } t ? t.Result ?? "" : "";
+        return await LocalAsr.Listen(Recorder.Floats(pcm), s.Language, s.Clean, Store.Dictionary.ToList(), screen, ct);
+    }
+
+    /// 把边说边识别好的几截和最后一截拼起来；中间出过错就整段重来
+    private async Task<LocalAsr.Heard> Gather(byte[] pcm, List<Task<LocalAsr.Heard>> parts, int cut, CancellationToken ct)
+    {
+        if (parts.Count > 0)
+        {
+            try
+            {
+                var text = ""; var unsure = new List<Hint>();
+                foreach (var p in parts)
+                {
+                    var h = await p.WaitAsync(ct);
+                    // 停顿处模型总爱加句号，其实话还没说完；换成逗号，断句交给整理
+                    text += System.Text.RegularExpressions.Regex.Replace(h.Text.Trim(), "[。.]$", ","); unsure.AddRange(h.Unsure);
+                }
+                if (pcm.Length - cut > 9600) { var h = await Listen(pcm[cut..], ct); text += h.Text; unsure.AddRange(h.Unsure); }
+                if (text.Trim().Length > 0) return new(text, unsure);
+            }
+            catch (Exception e) when (e is not OperationCanceledException) { App.Log(e); }
+        }
+        return await Listen(pcm, ct);
+    }
+
+    /// fromKeys：按键那边已经自己归位，这时再归位会把用户紧接着按的下一次冲掉
+    public async Task Finish(bool fromKeys = false)
     {
         if (_state != State.Recording) return;
-        Keys.Reset(); _limit.Stop();
+        if (!fromKeys) Keys.Reset();
+        _limit.Stop(); _early.Stop();
+        var parts = _parts.ToList(); var cut = _cut;
         var (pcm, sec, peak) = _rec.Stop();
         Speaker.Restore();
         if (sec < 0.4 || peak < 0.0015) { _state = State.Idle; if (sec < 0.4) Overlay.Hide(); else Overlay.Message("没听到声音，看一下麦克风", true, 3); return; }
@@ -84,12 +135,22 @@ public sealed class Controller : IDisposable
         _state = State.Processing; Keys.Processing = true;
         Overlay.Thinking(_mode);
         var work = _work = new CancellationTokenSource();
-        try { await Process(pcm, sec, _mode, _target, _selection, work.Token); }
+        try { await Process(pcm, parts, cut, sec, _mode, _target, _selection, work.Token); }
         catch (OperationCanceledException) { }
-        finally { if (_work == work) { _state = State.Idle; Keys.Processing = false; } }
+        finally { if (_work == work) { _state = State.Idle; Keys.Processing = false; Next(); } }
     }
 
-    private async Task Process(byte[] pcm, double sec, Mode mode, (nint hwnd, string app, string title, int pid) at, Task<string>? selection, CancellationToken ct)
+    /// 整理期间按过说话键：整理完马上开始录
+    private async void Next()
+    {
+        if (_queued is null) return;
+        await Task.Delay(300);
+        if (_state != State.Idle || _queued is not { } q) return;
+        _queued = null; Start(q.mode);
+        if (q.free && _state == State.Recording) Overlay.Recording(_mode, true);
+    }
+
+    private async Task Process(byte[] pcm, List<Task<LocalAsr.Heard>> parts, int cut, double sec, Mode mode, (nint hwnd, string app, string title, int pid) at, Task<string>? selection, CancellationToken ct)
     {
         var s = Store.Settings;
         var item = new HistoryItem { Mode = mode, App = at.app, Seconds = Math.Round(sec, 1), Audio = $"{DateTimeOffset.Now.ToUnixTimeMilliseconds()}.wav" };
@@ -98,7 +159,7 @@ public sealed class Controller : IDisposable
         try
         {
             if (s.Engine == Engine.Local && !LocalAsr.Ready) Overlay.Message("识别模型还在准备，好了就出字", false, 600);
-            var raw = await Recognize(pcm, ct);
+            var heard = await Gather(pcm, parts, cut, ct); var raw = heard.Text;
             var enter = mode == Mode.Dictate ? Pipeline.TrailingEnter(raw) : null;
             if (enter is not null) raw = enter;
             if (raw.Trim().Length == 0)
@@ -111,7 +172,7 @@ public sealed class Controller : IDisposable
             Overlay.Thinking(mode);
             var sel = selection is null ? "" : await selection;
             var clip = mode == Mode.Ask && sel.Trim().Length == 0 ? TextIO.ClipboardText() : "";
-            var r = await Pipeline.Produce(raw, mode, at.app, at.title, sel, clip, s, Store.Dictionary.ToList(), Store.Snippets.ToList(), ct);
+            var r = await Pipeline.Produce(raw, mode, at.app, at.title, sel, clip, s, Store.Dictionary.ToList(), Store.Snippets.ToList(), ct, heard.Unsure, _screen is { IsCompletedSuccessfully: true } seen ? seen.Result ?? "" : "");
             ct.ThrowIfCancellationRequested();
             item.Text = r.Text;
             switch (r.Kind)
@@ -144,26 +205,22 @@ public sealed class Controller : IDisposable
 
     private static void Drop(HistoryItem i) { if (i.Audio is not null) try { File.Delete(Path.Combine(Store.Recordings, i.Audio)); } catch { } }
 
-    private static Task<string> Recognize(byte[] pcm, CancellationToken ct)
-    {
-        var s = Store.Settings;
-        return s.Engine == Engine.Cloud ? Ai.CohereTranscribe(Recorder.Wav(pcm), s, ct) : LocalAsr.Transcribe(Recorder.Floats(pcm), s.Language, s.Clean, ct);
-    }
-
     public static async Task Retry(HistoryItem h)
     {
         if (h.Audio is null) return;
         var path = Path.Combine(Store.Recordings, h.Audio);
         if (!File.Exists(path)) throw new UserError("录音文件不在了");
-        h.Raw = await Recognize(Recorder.ReadPcm(path), CancellationToken.None);
-        var r = await Pipeline.Produce(h.Raw, h.Mode, h.App, "", "", "", Store.Settings, Store.Dictionary.ToList(), Store.Snippets.ToList());
+        var s = Store.Settings; var pcm = Recorder.ReadPcm(path); var words = Store.Dictionary.ToList();
+        var heard = s.Engine == Engine.Cloud ? new LocalAsr.Heard(await Ai.CohereTranscribe(Recorder.Wav(pcm), s, CancellationToken.None), []) : await LocalAsr.Listen(Recorder.Floats(pcm), s.Language, s.Clean, words, "", CancellationToken.None);
+        h.Raw = heard.Text;
+        var r = await Pipeline.Produce(h.Raw, h.Mode, h.App, "", "", "", s, words, Store.Snippets.ToList(), default, heard.Unsure);
         h.Text = r.Text; h.Corrected = null;
         Store.SaveHistory();
     }
 
     public void Cancel(bool silent)
     {
-        Keys.Reset(); _limit.Stop();
+        _queued = null; Keys.Reset(); _limit.Stop(); _early.Stop(); _parts.Clear();
         if (_state == State.Idle) return;
         if (_state == State.Recording) { _rec.Stop(); Speaker.Restore(); }
         _work?.Cancel(); _work = null;

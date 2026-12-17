@@ -117,6 +117,7 @@ public static class Store
         Dictionary = Read<List<DictWord>>("dictionary.json") ?? [];
         Snippets = Read<List<Snippet>>("snippets.json") ?? [];
         Prune();
+        Habits.Load(Path.Combine(Dir, "habit_words.json"), History.Where(h => h.Mode == Mode.Dictate).Select(h => h.Shown).ToList());
     }
 
     private static T? Read<T>(string name) where T : class
@@ -154,6 +155,7 @@ public static class Store
         if (Settings.HistoryDays == 0) { DeleteAudio(h); return; }
         History.Insert(0, h);
         SaveHistory();
+        if (h.Mode == Mode.Dictate) Habits.Add(h.Shown);
     }
 
     public static void Remove(HistoryItem h) { DeleteAudio(h); History.Remove(h); SaveHistory(); }

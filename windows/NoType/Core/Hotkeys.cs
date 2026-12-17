@@ -84,7 +84,7 @@ public sealed class Hotkeys : IDisposable
             if (_talkDown) return true;                    // 按住时系统会一直重复
             _talkDown = true;
             if (_phase == Phase.Free) { _phase = Phase.Idle; Fire(Finish); return true; }
-            if (_phase == Phase.Idle && !Processing)
+            if (_phase == Phase.Idle)                      // 上一句还在整理也收，由 Controller 排队
             {
                 _phase = Phase.Held; _since = Environment.TickCount64; _mode = Mode.Dictate; _combo = false;
                 Fire(() => Start?.Invoke(Mode.Dictate));

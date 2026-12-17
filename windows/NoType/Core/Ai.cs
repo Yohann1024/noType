@@ -135,8 +135,17 @@ public static partial class Pipeline
         return t;
     }
 
+    /// 回答里带了没转义的引号，JSON 就解析不了：直接把正文取出来，别把代码显示给用户
+    internal static Output Salvage(string reply)
+    {
+        var a = Regex.Match(reply, "\"content\"\\s*:\\s*\""); var b = Regex.Match(reply, "\"\\s*\\}\\s*$");
+        if (!a.Success || !b.Success || b.Index < a.Index + a.Length) return new(Kind.Answer, reply);
+        var text = reply[(a.Index + a.Length)..b.Index].Replace("\\n", "\n").Replace("\\\"", "\"");
+        return new(Regex.IsMatch(reply[..a.Index], "\"type\"\\s*:\\s*\"(write|edit)\"") ? Kind.Insert : Kind.Answer, text);
+    }
+
     public static async Task<Output> Produce(string raw, Mode mode, string app, string title, string selection, string clip, Settings s,
-        IReadOnlyList<DictWord> words, IReadOnlyList<Snippet> snippets, CancellationToken ct = default)
+        IReadOnlyList<DictWord> words, IReadOnlyList<Snippet> snippets, CancellationToken ct = default, IReadOnlyList<Hint>? unsure = null, string screen = "")
     {
         var near = SoundMatch.Relevant(words, raw);
         var user = $"<transcript>\n{raw}\n</transcript>";
@@ -145,13 +154,18 @@ public static partial class Pipeline
             case Mode.Dictate:
                 var n = Norm(raw);
                 if (snippets.FirstOrDefault(x => Norm(x.Trigger) is { Length: > 0 } t && t == n) is { } hit) return new(Kind.Insert, hit.Expansion);
-                if (s.Polish && Quick(raw, words) is { } q) return new(Kind.Insert, q);
+                unsure ??= [];
+                if (s.Polish && unsure.Count == 0 && Quick(raw, words) is { } q) return new(Kind.Insert, q);
                 if (!s.Polish) return new(Kind.Insert, Expand(raw, snippets));
                 if (s.DeepSeekKey.Length == 0) return new(Kind.Insert, Expand(raw, snippets), "没填 DeepSeek key，输出的是原话");
                 try
                 {
-                    var t = await Ai.Chat(Prompts.Dictate(app, s.UseContext ? title : "", near, snippets, s), user, s, fast: true, ct: ct);
+                    var latin = HabitWords.Terms(Habits.Counts);
+                    var t = await Ai.Chat(Prompts.Dictate(app, s.UseContext ? title : "", near, snippets, s, unsure, latin), user, s, fast: true, ct: ct);
                     if (t.Length == 0 || t == Prompts.Cancel) return new(Kind.Cancelled, "");
+                    // 快捷短语展开后的内容不参与比对，否则会被当成 AI 自己加的
+                    if (!snippets.Any(x => x.Expansion.Length > 0 && t.Contains(x.Expansion)))
+                        t = EditGuard.Check(raw, t, near.Select(w => w.Word).Concat(s.OccupationTerms).Concat(latin).Concat(unsure.Select(h => h.Word)), title + " " + screen);
                     t = Expand(t, snippets);
                     var extra = snippets.Where(x => x.Expansion.Length > 0).Sum(x => (t.Split(x.Expansion).Length - 1) * x.Expansion.Length);
                     // 比原话长出一大截，多半是在答题而不是整理
@@ -167,7 +181,7 @@ public static partial class Pipeline
                 var reply = await Ai.Chat(sel ? Prompts.AskSelection(app) : Prompts.Ask(app, s.UseContext ? title : "", clip, s),
                     sel ? $"<selection>\n{selection}\n</selection>\n<voice>\n{raw}\n</voice>" : $"<voice>\n{raw}\n</voice>", s, json: true, ct: ct);
                 var o = Ai.Object(reply); var content = Ai.Str(o?["content"]);
-                if (content.Length == 0) return new(Kind.Answer, reply);
+                if (content.Length == 0) return Salvage(reply);
                 return Ai.Str(o?["type"]) switch { "edit" or "write" => new(Kind.Insert, content), "search" => new(Kind.Search, content), _ => new(Kind.Answer, content) };
         }
     }

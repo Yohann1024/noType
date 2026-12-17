@@ -40,6 +40,8 @@ public sealed class CohereModel : IDisposable
     /// <param name="samples">16 kHz 单声道</param>
     public string Transcribe(float[] samples, string language = "zh", bool clean = false, CancellationToken ct = default)
     {
+        foreach (var x in _kept) x.Cross.Dispose();
+        _kept.Clear();
         var sb = new StringBuilder();
         // 长录音在安静处切开，每段不超过 33 秒
         foreach (var (start, len) in Split(samples))
@@ -90,7 +92,7 @@ public sealed class CohereModel : IDisposable
         var mel = Mel.Compute(audio, out var frames);
         if (frames == 0) return "";
         using var melV = OrtValue.CreateTensorValueFromMemory(mel, [1, Mel.Bins, frames]);
-        using var cross = _enc.Run(_run, ["mel"], [melV], ["n_layer_cross_k", "n_layer_cross_v"]);
+        var cross = _enc.Run(_run, ["mel"], [melV], ["n_layer_cross_k", "n_layer_cross_v"]);
 
         long[] prompt = [_ids["▁"], _ids["<|startofcontext|>"], _ids["<|startoftranscript|>"], _ids["<|pnc|>"],
                          _ids[clean ? "<|clean|>" : "<|verbatim|>"], _ids.GetValueOrDefault($"<|{lang}|>", _ids["<|zh|>"])];
@@ -124,8 +126,102 @@ public sealed class CohereModel : IDisposable
                 if (Looping(ids)) break;
             }
         }
+        catch { cross.Dispose(); throw; }
         finally { owner?.Dispose(); }
-        return Text(ids);
+        var text = Text(ids);
+        // 声音编码留着，马上要拿候选词来比
+        if (text.Trim().Length == 0) cross.Dispose(); else _kept.Add(new(prompt, ids, cross));
+        return text;
+    }
+
+    private sealed record Kept(long[] Prompt, List<int> Ids, IDisposableReadOnlyCollection<OrtValue> Cross);
+    private readonly List<Kept> _kept = [];
+
+    /// <summary>
+    /// 把候选词放回原句，对着同一段录音重新打分，返回比原来低多少（0 表示一样像，-99 表示没算）。
+    /// 只重算换掉的词和后面十几个字，前面的直接沿用，所以很快；超过时间预算就停。
+    /// </summary>
+    public double[] Score(IReadOnlyList<Hint> items, int budgetMs = 500)
+    {
+        var score = Enumerable.Repeat(-99.0, items.Count).ToArray(); var until = Environment.TickCount64 + budgetMs;
+        foreach (var seg in _kept)
+        {
+            var bytes = seg.Ids.Select(Bytes).ToList(); var all = bytes.SelectMany(x => x).ToArray();
+            var todo = Enumerable.Range(0, items.Count).Where(i => score[i] <= -99 && Find(all, items[i].Heard) >= 0).ToList();
+            if (todo.Count == 0) continue;
+            var p = seg.Prompt.Length; var size = _cacheShape.Aggregate(1L, (a, b) => a * b);
+            using var k0 = OrtValue.CreateTensorValueFromMemory(new float[size], _cacheShape); using var v0 = OrtValue.CreateTensorValueFromMemory(new float[size], _cacheShape);
+            var ids = seg.Ids.Append(Eos).ToArray();
+            using var whole = Run(seg, [.. seg.Prompt, .. seg.Ids.Select(x => (long)x)], 0, k0, v0);
+            var logits = whole[0].GetTensorDataAsSpan<float>(); var vocab = logits.Length / (p + seg.Ids.Count);
+            var baseLp = new double[ids.Length];
+            for (var i = 0; i < ids.Length; i++) baseLp[i] = LogProb(logits.Slice((p - 1 + i) * vocab, vocab), ids[i]);
+            foreach (var n in todo)
+            {
+                if (Environment.TickCount64 > until) return score;
+                var heard = Encoding.UTF8.GetBytes(items[n].Heard); var at = Find(all, items[n].Heard);
+                // 换到整个 token 的边界上
+                int a = 0, pos = 0; while (pos + bytes[a].Length <= at) pos += bytes[a++].Length;
+                int b = a, end = pos; while (end < at + heard.Length) end += bytes[b++].Length;
+                var tail = ids[b..Math.Min(ids.Length, b + 14)];
+                var old = 0.0; for (var i = a; i < b + tail.Length; i++) old += baseLp[i];
+                var mid = all[pos..at].Concat(Encoding.UTF8.GetBytes(items[n].Word)).Concat(all[(at + heard.Length)..end]).ToArray();
+                var first = logits.Slice((p - 1 + a) * vocab, vocab).ToArray();
+                foreach (var way in new[] { Encode(mid, 64), Encode(mid, 3) }.Where(x => x.Count > 0).DistinctBy(x => string.Join(',', x)))
+                {
+                    int[] seq = [.. way, .. tail];
+                    var sum = LogProb(first, seq[0]);
+                    if (seq.Length > 1)
+                    {
+                        using var r = Run(seg, seq[..^1].Select(x => (long)x).ToArray(), p + a, whole[1], whole[2]);
+                        var l = r[0].GetTensorDataAsSpan<float>();
+                        for (var i = 1; i < seq.Length; i++) sum += LogProb(l.Slice((i - 1) * vocab, vocab), seq[i]);
+                    }
+                    score[n] = Math.Max(score[n], Math.Round(sum - old, 2));
+                }
+            }
+        }
+        return score;
+    }
+
+    private IDisposableReadOnlyCollection<OrtValue> Run(Kept seg, long[] input, long offset, OrtValue k, OrtValue v)
+    {
+        using var tok = OrtValue.CreateTensorValueFromMemory(input, [1, input.Length]); using var off = OrtValue.CreateTensorValueFromMemory(new[] { offset }, []);
+        return _dec.Run(_run, ["tokens", "in_n_layer_self_k_cache", "in_n_layer_self_v_cache", "n_layer_cross_k", "n_layer_cross_v", "offset"],
+            [tok, k, v, seg.Cross[0], seg.Cross[1], off], ["logits", "out_n_layer_self_k_cache", "out_n_layer_self_v_cache"]);
+    }
+
+    private static double LogProb(ReadOnlySpan<float> l, int id)
+    {
+        var max = System.Numerics.Tensors.TensorPrimitives.Max(l); var sum = 0.0;
+        foreach (var x in l) if (x > max - 30) sum += Math.Exp(x - max);
+        return l[id] - max - Math.Log(sum);
+    }
+
+    private static int Find(byte[] all, string s) => all.AsSpan().IndexOf(Encoding.UTF8.GetBytes(s));
+
+    /// 每次取最长的词元；max 限制每个词元最多几个字节
+    private List<int> Encode(byte[] b, int max)
+    {
+        _byBytes ??= _ids.Where(x => !(x.Key.StartsWith("<|") && x.Key.EndsWith("|>"))).GroupBy(x => Convert.ToHexString(Bytes(x.Value))).ToDictionary(g => g.Key, g => g.Min(x => x.Value));
+        var o = new List<int>();
+        for (var i = 0; i < b.Length;)
+        {
+            var n = Math.Min(max, b.Length - i);
+            while (n > 0 && !_byBytes.ContainsKey(Convert.ToHexString(b, i, n))) n--;
+            if (n == 0) return [];
+            o.Add(_byBytes[Convert.ToHexString(b, i, n)]); i += n;
+        }
+        return o;
+    }
+    private Dictionary<string, int>? _byBytes;
+
+    private byte[] Bytes(int id)
+    {
+        var t = _tokens[id] ?? "";
+        if (t.StartsWith("<|") && t.EndsWith("|>")) return [];
+        // <0xE4> 这样的词是单个 UTF-8 字节
+        return t.Length == 6 && t.StartsWith("<0x") && t[5] == '>' ? [Convert.ToByte(t.Substring(3, 2), 16)] : Encoding.UTF8.GetBytes(t.Replace('▁', ' '));
     }
 
     /// 静音或噪音时模型偶尔会重复同一串字，发现就停
@@ -142,21 +238,9 @@ public sealed class CohereModel : IDisposable
         return false;
     }
 
-    private string Text(List<int> ids)
-    {
-        var buf = new List<byte>();
-        foreach (var i in ids)
-        {
-            var t = _tokens[i] ?? "";
-            if (t.StartsWith("<|") && t.EndsWith("|>")) continue;
-            // <0xE4> 这样的词是单个 UTF-8 字节
-            if (t.Length == 6 && t.StartsWith("<0x") && t[5] == '>') buf.Add(Convert.ToByte(t.Substring(3, 2), 16));
-            else buf.AddRange(Encoding.UTF8.GetBytes(t));
-        }
-        return Encoding.UTF8.GetString(buf.ToArray()).Replace('▁', ' ');
-    }
+    private string Text(List<int> ids) => Encoding.UTF8.GetString(ids.SelectMany(Bytes).ToArray());
 
-    public void Dispose() { _enc.Dispose(); _dec.Dispose(); _run.Dispose(); }
+    public void Dispose() { foreach (var x in _kept) x.Cross.Dispose(); _kept.Clear(); _enc.Dispose(); _dec.Dispose(); _run.Dispose(); }
 }
 
 /// <summary>128 维对数梅尔特征，参数与 sherpa-onnx 一致（25ms 窗、10ms 步、librosa 滤波器、按维归一化）</summary>

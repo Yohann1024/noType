@@ -40,6 +40,14 @@ public static class SoundMatch
         return s.EndsWith("ng") && !s.EndsWith("ong") ? s[..^1] : s;
     }
 
+    /// 两个音节是否容易听混：完全同音，或声母、韵母有一个相同
+    public static bool Near(string a, string b)
+    {
+        if (a == b) return true;
+        var x = Split(a); var y = Split(b);
+        return x.Item2.Length > 0 && y.Item2.Length > 0 && (x.Item1 == y.Item1 || x.Item2 == y.Item2);
+    }
+
     private static (string, string) Split(string s)
     {
         var i = s.IndexOfAny(['a', 'e', 'i', 'o', 'u', 'v']);
