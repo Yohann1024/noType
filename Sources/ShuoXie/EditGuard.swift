@@ -15,20 +15,26 @@ enum EditGuard {
     private static let negative = Set("不没别未无非")
     private static let corrections = ["不对", "不是", "说错", "算了", "改成", "换成", "应该是", "我是说", "当我没说", "不要了", "哦不", "取消", "wait", "actually", "sorry"]
 
-    static func check(raw: String, out: String, licensed: [String]) -> Result {
+    static func check(raw: String, out: String, licensed: [String], seen: String = "") -> Result {
         let a = tokens(raw), b = tokens(out)
         guard !a.isEmpty, !b.isEmpty, a.count * b.count < 4_000_000 else { return Result(text: out, reverted: []) }
         let lic = licensed.map { $0.lowercased() }.filter { $0.count >= 2 }
+        // 窗口里正显示着的英文名，AI 照着改的可以信
+        let shown = Set(seen.lowercased().split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }.filter { $0.count >= 3 }.map(String.init))
         var edits: [(Range<String.Index>, String)] = []
         var reverted: [Change] = []
         for h in hunks(a, b) {
             let ra = Array(a[h.a]), rb = Array(b[h.b])
             if allowed(ra, rb, h, a, b, raw, out, lic) { continue }
+            if content(ra).contains(where: { !$0.han }), let w = content(rb).first(where: { !$0.han }), shown.contains(w.key) { continue }
             let from = ra.isEmpty ? "" : String(raw[ra.first!.range.lowerBound..<ra.last!.range.upperBound])
             let to = rb.isEmpty ? "" : String(out[rb.first!.range.lowerBound..<rb.last!.range.upperBound])
             reverted.append(Change(from: from, to: to))
             if let f = rb.first, let l = rb.last {
-                edits.append((f.range.lowerBound..<l.range.upperBound, from))
+                // 「版本的 noType」退回成中文时，前面为英文留的空格也去掉
+                var s = f.range.lowerBound
+                if s > out.startIndex, !f.han, let c = from.unicodeScalars.first, c.value >= 0x4E00 { let p = out.index(before: s); if out[p] == " " { s = p } }
+                edits.append((s..<l.range.upperBound, from))
             } else {
                 // 被删掉的整句补回原来的位置，连同它前后的停顿
                 let at = h.b.lowerBound > 0 ? b[h.b.lowerBound - 1].range.upperBound : out.startIndex

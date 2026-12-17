@@ -764,7 +764,7 @@ final class Controller {
                 }
                 // 快捷短语展开后的内容不参与比对，否则会被当成 AI 自己加的
                 let checked = snippets.contains { !$0.expansion.isEmpty && t.contains($0.expansion) } ? t
-                    : EditGuard.check(raw: raw, out: t, licensed: near.map(\.word) + s.occupationTerms + latin + unsure.map(\.word)).text
+                    : EditGuard.check(raw: raw, out: t, licensed: near.map(\.word) + s.occupationTerms + latin + unsure.map(\.word), seen: [context?.windowTitle, context?.beforeCursor, context?.afterCursor, context?.screen].compactMap { $0 }.joined(separator: " ")).text
                 let finalOut = SnippetMatcher.inlineExpand(checked, snippets: snippets)
                 // 整理结果比原文长出一大截（且不含快捷短语展开），多半是模型在答题而不是整理，退回原文
                 let maxAllowed = raw.count * 3 + 60 + SnippetMatcher.expandedLength(in: finalOut, snippets: snippets)
